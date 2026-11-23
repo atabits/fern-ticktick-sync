@@ -1,4 +1,4 @@
-# Fern TickTick Sync
+# Fern TickTick Sync (Beta)
 
 Official two-way **TickTick Open API v1** synchronization plugin for [Fern](https://github.com/atabits/fern) with zero-secret-exposure **OAuth 2.0** (`SecretsVault`).
 

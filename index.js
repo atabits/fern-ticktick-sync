@@ -309,7 +309,10 @@ function renderOnboardingView() {
     return ui.vstack({ gap: 16, padding: 24 }, [
       ui.hstack({ justify: "between", align: "center" }, [
         ui.vstack({ gap: 4 }, [
-          ui.heading("TickTick", 1),
+          ui.hstack({ gap: 8, align: "center" }, [
+            ui.heading("TickTick", 1),
+            ui.badge({ label: "Beta", color: "#f59e0b" }),
+          ]),
           ui.text({
             text: t(
               "Двусторонняя синхронизация списков и задач между Fern и TickTick.",
@@ -384,7 +387,10 @@ function renderOnboardingView() {
 
   return ui.vstack({ gap: 16, padding: 24 }, [
     ui.vstack({ gap: 4 }, [
-      ui.heading(t("Подключение TickTick", "Connect TickTick"), 1),
+      ui.hstack({ gap: 8, align: "center" }, [
+        ui.heading(t("Подключение TickTick", "Connect TickTick"), 1),
+        ui.badge({ label: "Beta", color: "#f59e0b" }),
+      ]),
       ui.text({
         text: t(
           "Синхронизирует ваши списки и задачи с мобильным TickTick в обе стороны.",
@@ -663,7 +669,10 @@ function renderConnectedView() {
   return ui.vstack({ gap: 14, padding: 24 }, [
     ui.hstack({ justify: "between", align: "center", wrap: true }, [
       ui.vstack({ gap: 2 }, [
-        ui.heading("TickTick", 1),
+        ui.hstack({ gap: 8, align: "center" }, [
+          ui.heading("TickTick", 1),
+          ui.badge({ label: "Beta", color: "#f59e0b" }),
+        ]),
         ui.text({
           text: `${t("Последний синк", "Last sync")}: ${formatTime(state.lastSyncAt)}`,
           muted: true,
