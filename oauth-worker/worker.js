@@ -14,6 +14,7 @@ const PINNED_SCOPE = "tasks:read tasks:write";
 const MAX_BODY_BYTES = 4096;
 const MAX_CODE_LEN = 1024;
 const MAX_REFRESH_TOKEN_LEN = 2048;
+const UPSTREAM_TIMEOUT_MS = 15_000;
 const PKCE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
 
 function jsonError(error, status) {
@@ -116,7 +117,7 @@ export default {
     }
 
     const contentType = request.headers.get("content-type");
-    if (contentType && contentType.toLowerCase().split(";")[0].trim() !== "application/x-www-form-urlencoded") {
+    if (!contentType || contentType.toLowerCase().split(";")[0].trim() !== "application/x-www-form-urlencoded") {
       return jsonError("unsupported_media_type", 415);
     }
 
@@ -132,6 +133,11 @@ export default {
     }
 
     const form = new URLSearchParams(bodyRes.text);
+    const reqClientId = form.get("client_id");
+    if (reqClientId !== null && reqClientId.trim() !== "" && reqClientId.trim() !== clientId) {
+      return jsonError("invalid_client", 400);
+    }
+
     const grantType = form.get("grant_type") || "";
     if (grantType !== "authorization_code" && grantType !== "refresh_token") {
       return jsonError("unsupported_grant_type", 400);
@@ -183,22 +189,43 @@ export default {
     }
 
     const basic = btoa(`${clientId}:${clientSecret}`);
-    const upstream = await fetch(TICKTICK_TOKEN_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Basic ${basic}`,
-        "Content-Type": "application/x-www-form-urlencoded",
-        Accept: "application/json",
-      },
-      body: forward.toString(),
-    });
+    let upstream;
+    try {
+      const fetchInit = {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${basic}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+          Accept: "application/json",
+        },
+        body: forward.toString(),
+      };
+      if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+        fetchInit.signal = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
+      }
+      upstream = await fetch(TICKTICK_TOKEN_URL, fetchInit);
+    } catch (err) {
+      const isTimeout = err && (err.name === "TimeoutError" || err.name === "AbortError");
+      return jsonError(isTimeout ? "gateway_timeout" : "bad_gateway", isTimeout ? 504 : 502);
+    }
 
-    return new Response(upstream.body, {
-      status: upstream.status,
-      headers: {
-        "Content-Type": "application/json",
-        "Cache-Control": "no-store",
-      },
-    });
+    const upstreamType = (upstream.headers.get("content-type") || "").toLowerCase();
+    const rawBody = await upstream.text();
+    if (upstreamType.includes("json") || rawBody.trim().startsWith("{")) {
+      return new Response(rawBody, {
+        status: upstream.status,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+    return Response.json(
+      { error: "upstream_error", status: upstream.status },
+      {
+        status: upstream.status >= 400 ? upstream.status : 502,
+        headers: { "Cache-Control": "no-store" },
+      }
+    );
   },
 };

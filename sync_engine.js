@@ -1,6 +1,7 @@
 // 3-way TickTick Open API v1 <-> Fern synchronization engine.
 // Handles initial deduplication, vanished-task completed-vs-deleted detection,
-// recurring task completion semantics, subtask topological ordering, and offline dirty queue.
+// recurring task completion semantics, subtask topological ordering, checkpointed
+// state persistence (safe against 429 & QuickJS JSON node limits), and offline dirty queue.
 
 import {
   canonicalTaskHash,
@@ -17,15 +18,18 @@ const DIRTY_KEY = "tt_dirty_queue_v1";
 const LOG_KEY = "tt_sync_log_v1";
 const MAX_LOG_ENTRIES = 40;
 const INITIAL_DEDUP_BASE_HASH = "__initial_dedup_divergence__";
+const PROJECT_FETCH_CONCURRENCY = 4;
+const PHASE_D_CHECKPOINT_INTERVAL = 10;
+const MAX_DISABLED_PROJECT_PROBES = 5;
 export const INBOX_KEY = "__inbox__";
 
 export function defaultSyncState() {
   return {
     projects: {}, // { [ttProjectId]: { fernListId: string|null, name: string, color: string|null, enabled: boolean } }
-    tasks: {}, // { [fernId]: { ttId, ttProjectId, baseHash, lastSyncedAt, isRecurring } }
-    ttToFern: {}, // { [ttId]: fernId }
+    tasks: {}, // { [fernId]: { ttId, ttProjectId, baseHash, lastSyncedAt, isRecurring, etag } }
+    ttToFern: {}, // rebuilt in memory from `tasks`: { [ttId]: fernId }
     unlinkedFernIds: {}, // { [fernId]: timestamp } tombstones for delete_policy: "unlink"
-    unlinkedTtIds: {}, // { [ttId]: timestamp } tombstones for tasks moved to an unsynced Fern list
+    unlinkedTtIds: {}, // { [ttId]: { at, fernId, ttProjectId } | timestamp } tombstones for unsynced moves
     inboxProjectId: null,
     inboxEnabled: true,
     mappingEpoch: 0,
@@ -33,6 +37,36 @@ export function defaultSyncState() {
     lastSyncSummary: null,
     lastError: null,
   };
+}
+
+function isInboxProjectId(id) {
+  return typeof id === "string" && id.startsWith("inbox");
+}
+
+function safeParseJsonObject(raw, fallbackObj) {
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch (_err) {
+      // Fall through to fallback
+    }
+  }
+  return fallbackObj && typeof fallbackObj === "object" && !Array.isArray(fallbackObj)
+    ? fallbackObj
+    : {};
+}
+
+function rebuildTtToFern(tasks) {
+  const out = {};
+  for (const [fernId, link] of Object.entries(tasks || {})) {
+    if (link && link.ttId) {
+      out[link.ttId] = fernId;
+    }
+  }
+  return out;
 }
 
 function topoSortTasks(tasks, idKey = "id", parentKey = "parentId") {
@@ -59,33 +93,122 @@ function topoSortTasks(tasks, idKey = "id", parentKey = "parentId") {
   return out;
 }
 
+function topoSortLinkedIds(linkedFernIds, fernById, remoteById, state) {
+  const idSet = new Set(linkedFernIds);
+  const visited = new Set();
+  const visiting = new Set();
+  const out = [];
+
+  function visit(fernId) {
+    if (visited.has(fernId) || visiting.has(fernId)) return;
+    visiting.add(fernId);
+    const localTask = fernById.get(fernId);
+    const link = state.tasks[fernId];
+    const remoteTask = link ? remoteById.get(link.ttId) : null;
+
+    if (localTask && localTask.parentId && idSet.has(localTask.parentId)) {
+      visit(localTask.parentId);
+    }
+    if (remoteTask && remoteTask.parentId) {
+      const remoteParentFernId = state.ttToFern[remoteTask.parentId];
+      if (remoteParentFernId && idSet.has(remoteParentFernId)) {
+        visit(remoteParentFernId);
+      }
+    }
+
+    visiting.delete(fernId);
+    visited.add(fernId);
+    out.push(fernId);
+  }
+
+  for (const fernId of linkedFernIds) visit(fernId);
+  return out;
+}
+
 function isAbortingApiError(err) {
-  return Boolean(err && (err.fatal || err.status === 401 || err.status === 429));
+  return Boolean(
+    err &&
+      (err.fatal ||
+        err.status === 401 ||
+        err.status === 429 ||
+        err.code === "REFRESH_TRANSIENT" ||
+        err.code === "AUTH_CONFIG_INCOMPLETE")
+  );
+}
+
+async function mapWithConcurrency(items, concurrency, fn) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  let abortErr = null;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+
+  async function worker() {
+    while (!abortErr) {
+      const idx = nextIdx++;
+      if (idx >= items.length) return;
+      try {
+        results[idx] = await fn(items[idx], idx);
+      } catch (err) {
+        if (!abortErr) abortErr = err;
+        return;
+      }
+    }
+  }
+
+  const workers = [];
+  for (let i = 0; i < workerCount; i++) {
+    workers.push(worker());
+  }
+  await Promise.all(workers);
+  if (abortErr) throw abortErr;
+  return results;
 }
 
 export function createSyncEngine(fern, api) {
   let syncing = false;
   let dirtySeq = 0;
+  let activeLogBuffer = null;
 
   function loadState() {
     const raw = fern.storage.get(STATE_KEY);
     if (!raw || typeof raw !== "object") return defaultSyncState();
+    const tasks = safeParseJsonObject(raw.tasksJson, raw.tasks);
+    const unlinkedFernIds = safeParseJsonObject(raw.unlinkedFernJson, raw.unlinkedFernIds);
+    const unlinkedTtIds = safeParseJsonObject(raw.unlinkedTtJson, raw.unlinkedTtIds);
+    const projects = raw.projects && typeof raw.projects === "object" ? raw.projects : {};
+
     return {
       ...defaultSyncState(),
-      ...raw,
-      projects: raw.projects && typeof raw.projects === "object" ? raw.projects : {},
-      tasks: raw.tasks && typeof raw.tasks === "object" ? raw.tasks : {},
-      ttToFern: raw.ttToFern && typeof raw.ttToFern === "object" ? raw.ttToFern : {},
-      unlinkedFernIds:
-        raw.unlinkedFernIds && typeof raw.unlinkedFernIds === "object" ? raw.unlinkedFernIds : {},
-      unlinkedTtIds:
-        raw.unlinkedTtIds && typeof raw.unlinkedTtIds === "object" ? raw.unlinkedTtIds : {},
+      projects,
+      tasks,
+      ttToFern: rebuildTtToFern(tasks),
+      unlinkedFernIds,
+      unlinkedTtIds,
+      inboxProjectId: raw.inboxProjectId ?? null,
+      inboxEnabled: raw.inboxEnabled !== false,
       mappingEpoch: Number.isFinite(Number(raw.mappingEpoch)) ? Number(raw.mappingEpoch) : 0,
+      lastSyncAt: raw.lastSyncAt ?? null,
+      lastSyncSummary: raw.lastSyncSummary ?? null,
+      lastError: raw.lastError ?? null,
     };
   }
 
   function saveState(state) {
-    fern.storage.set(STATE_KEY, state);
+    // Store large per-task maps as JSON strings so `js_to_json` stays well under
+    // Fern's 65,536 JSON-node limit even with 10,000+ linked tasks, and omit
+    // the redundant `ttToFern` reverse map (rebuilt in memory by `loadState()`).
+    fern.storage.set(STATE_KEY, {
+      projects: state.projects || {},
+      inboxProjectId: state.inboxProjectId ?? null,
+      inboxEnabled: state.inboxEnabled !== false,
+      mappingEpoch: Number.isFinite(Number(state.mappingEpoch)) ? Number(state.mappingEpoch) : 0,
+      lastSyncAt: state.lastSyncAt ?? null,
+      lastSyncSummary: state.lastSyncSummary ?? null,
+      lastError: state.lastError ?? null,
+      tasksJson: JSON.stringify(state.tasks || {}),
+      unlinkedFernJson: JSON.stringify(state.unlinkedFernIds || {}),
+      unlinkedTtJson: JSON.stringify(state.unlinkedTtIds || {}),
+    });
   }
 
   function loadDirtyQueue() {
@@ -103,8 +226,28 @@ export function createSyncEngine(fern, api) {
   }
 
   function appendLog(level, text) {
+    const entry = { at: Date.now(), level, text };
+    if (activeLogBuffer) {
+      activeLogBuffer.push(entry);
+      return;
+    }
     const logs = loadLogs();
-    logs.unshift({ at: Date.now(), level, text });
+    logs.unshift(entry);
+    if (logs.length > MAX_LOG_ENTRIES) logs.length = MAX_LOG_ENTRIES;
+    fern.storage.set(LOG_KEY, logs);
+  }
+
+  function flushLogBuffer() {
+    if (!activeLogBuffer || activeLogBuffer.length === 0) {
+      activeLogBuffer = null;
+      return;
+    }
+    const buffered = activeLogBuffer;
+    activeLogBuffer = null;
+    const logs = loadLogs();
+    for (let i = 0; i < buffered.length; i++) {
+      logs.unshift(buffered[i]);
+    }
     if (logs.length > MAX_LOG_ENTRIES) logs.length = MAX_LOG_ENTRIES;
     fern.storage.set(LOG_KEY, logs);
   }
@@ -118,18 +261,72 @@ export function createSyncEngine(fern, api) {
     return val === null || val === undefined || val === "" ? fallback : val;
   }
 
+  function resolveFernListForTtProject(state, ttProjectId) {
+    if (!ttProjectId) return null;
+    if (state.inboxProjectId && ttProjectId === state.inboxProjectId) return null;
+    if (isInboxProjectId(String(ttProjectId))) return null;
+    const proj = state.projects[ttProjectId];
+    return proj ? proj.fernListId || null : null;
+  }
+
+  function resolveTtProjectForFernList(state, fernListId) {
+    if (!fernListId) {
+      return state.inboxEnabled ? state.inboxProjectId || null : null;
+    }
+    for (const [ttPid, meta] of Object.entries(state.projects)) {
+      if (meta && meta.enabled && meta.fernListId === fernListId) {
+        return ttPid;
+      }
+    }
+    return null;
+  }
+
+  function isFernListSynced(state, fernListId) {
+    if (!fernListId) {
+      return state.inboxEnabled !== false;
+    }
+    return Boolean(resolveTtProjectForFernList(state, fernListId));
+  }
+
   function enqueueLocalEvent(kind, entityId, entity) {
-    if (!entityId) return;
-    const queue = loadDirtyQueue();
+    if (!entityId) return false;
+
     let op = "upsert";
     if (kind === "task.deleted") op = "delete";
     else if (kind === "task.completed") op = "complete";
     else if (kind === "task.reopened") op = "upsert";
 
+    // Filter out irrelevant unlinked tasks (unsynced lists, completed recurring history copies,
+    // won't-do snapshots) so the dirty queue never leaks and never triggers useless syncs.
+    if (entity && typeof entity === "object") {
+      const raw = fern.storage.get(STATE_KEY);
+      if (raw && typeof raw === "object") {
+        const projects = raw.projects && typeof raw.projects === "object" ? raw.projects : {};
+        const inboxEnabled = raw.inboxEnabled !== false;
+        const listId = entity.listId ?? null;
+        const listSynced = !listId
+          ? inboxEnabled
+          : Object.values(projects).some((m) => m && m.enabled && m.fernListId === listId);
+        const isClosedUnlinkedCandidate =
+          op === "delete" ||
+          op === "complete" ||
+          Boolean(entity.completed || entity.wontDoAt || entity.deletedAt) ||
+          !listSynced;
+        if (isClosedUnlinkedCandidate) {
+          const tasks = safeParseJsonObject(raw.tasksJson, raw.tasks);
+          const isLinked = Boolean(tasks[entityId]);
+          if (!isLinked) {
+            return false;
+          }
+        }
+      }
+    }
+
+    const queue = loadDirtyQueue();
     const existing = queue[entityId];
     // Preserve delete over earlier non-upsert events.
     if (existing && existing.op === "delete" && op !== "upsert") {
-      return;
+      return false;
     }
 
     let maxSeq = dirtySeq;
@@ -148,6 +345,7 @@ export function createSyncEngine(fern, api) {
       repeat: entity && entity.repeat ? entity.repeat : null,
     };
     saveDirtyQueue(queue);
+    return true;
   }
 
   function toggleProjectEnabled(ttProjectId, enabled) {
@@ -190,7 +388,7 @@ export function createSyncEngine(fern, api) {
     delete state.tasks[fernId];
   }
 
-  function linkTask(state, fernId, ttId, ttProjectId, baseHash, isRecurring) {
+  function linkTask(state, fernId, ttId, ttProjectId, baseHash, isRecurring, etag = null) {
     // Clean any stale reverse mapping.
     const prev = state.tasks[fernId];
     if (prev && prev.ttId && prev.ttId !== ttId && state.ttToFern[prev.ttId] === fernId) {
@@ -202,6 +400,7 @@ export function createSyncEngine(fern, api) {
       baseHash,
       lastSyncedAt: Date.now(),
       isRecurring: Boolean(isRecurring),
+      etag: typeof etag === "string" && etag.length > 0 ? etag : null,
     };
     state.ttToFern[ttId] = fernId;
     if (state.unlinkedFernIds && state.unlinkedFernIds[fernId]) {
@@ -212,31 +411,13 @@ export function createSyncEngine(fern, api) {
     }
   }
 
-  function resolveFernListForTtProject(state, ttProjectId) {
-    if (!ttProjectId) return null;
-    if (state.inboxProjectId && ttProjectId === state.inboxProjectId) return null;
-    if (String(ttProjectId).startsWith("inbox")) return null;
-    const proj = state.projects[ttProjectId];
-    return proj ? proj.fernListId || null : null;
-  }
-
-  function resolveTtProjectForFernList(state, fernListId) {
-    if (!fernListId) {
-      return state.inboxEnabled ? state.inboxProjectId || null : null;
-    }
-    for (const [ttPid, meta] of Object.entries(state.projects)) {
-      if (meta && meta.enabled && meta.fernListId === fernListId) {
-        return ttPid;
+  function findUnlinkedTombstoneForFernTask(state, fernId, remoteById) {
+    for (const [ttId, meta] of Object.entries(state.unlinkedTtIds || {})) {
+      if (meta && typeof meta === "object" && meta.fernId === fernId && remoteById.has(ttId)) {
+        return { ttId, meta, remoteTask: remoteById.get(ttId) };
       }
     }
     return null;
-  }
-
-  function isFernListSynced(state, fernListId) {
-    if (!fernListId) {
-      return state.inboxEnabled !== false;
-    }
-    return Boolean(resolveTtProjectForFernList(state, fernListId));
   }
 
   async function syncNow(opts = {}) {
@@ -244,6 +425,17 @@ export function createSyncEngine(fern, api) {
       return { skipped: true, reason: "already_running" };
     }
     syncing = true;
+    activeLogBuffer = [];
+
+    const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : null;
+    function reportProgress(percent, phase) {
+      if (!onProgress) return;
+      try {
+        onProgress({ percent, phase });
+      } catch (_err) {
+        // Progress reporting must never break sync
+      }
+    }
 
     const stats = {
       pulled: 0,
@@ -260,7 +452,6 @@ export function createSyncEngine(fern, api) {
     const allowPush = direction === "two_way" || direction === "push_only";
     const conflictPolicy = String(getOption("conflict_policy", "lww"));
     const deletePolicy = String(getOption("delete_policy", "trash"));
-    const configuredInboxId = String(getOption("inbox_project_id", "")).trim() || null;
 
     const state = loadState();
     const startEpoch = state.mappingEpoch || 0;
@@ -271,6 +462,7 @@ export function createSyncEngine(fern, api) {
     const dirtySnapshot = loadDirtyQueue();
     const processedDirtyIds = new Set();
     const skipPushFernIds = new Set();
+    let stateDirty = false;
 
     function checkMappingReset() {
       const latest = loadState();
@@ -279,6 +471,66 @@ export function createSyncEngine(fern, api) {
         return latest;
       }
       return null;
+    }
+
+    function mergeConcurrentToggles(latestState) {
+      const latestInboxEnabled = latestState.inboxEnabled !== false;
+      if (latestInboxEnabled !== initialInboxEnabled) {
+        state.inboxEnabled = latestInboxEnabled;
+      }
+      for (const [ttPid, latestMeta] of Object.entries(latestState.projects || {})) {
+        if (!state.projects[ttPid]) continue;
+        const latestEn = latestMeta ? latestMeta.enabled !== false : true;
+        if (!initialProjectEnabled.has(ttPid) || latestEn !== initialProjectEnabled.get(ttPid)) {
+          state.projects[ttPid].enabled = latestEn;
+        }
+      }
+    }
+
+    function flushProcessedDirty(fernByIdMap = null) {
+      const latestDirty = loadDirtyQueue();
+      let changed = false;
+      for (const fernId of Object.keys(dirtySnapshot)) {
+        const snap = dirtySnapshot[fernId];
+        const cur = latestDirty[fernId];
+        if (!cur || !snap) continue;
+        if (cur.seq !== snap.seq || cur.at !== snap.at || cur.op !== snap.op) continue;
+
+        let shouldDelete = processedDirtyIds.has(fernId);
+        if (!shouldDelete && fernByIdMap && !state.tasks[fernId]) {
+          const ft = fernByIdMap.get(fernId);
+          if (
+            !ft ||
+            ft.deletedAt ||
+            ft.completed ||
+            ft.wontDoAt ||
+            !isFernListSynced(state, ft.listId)
+          ) {
+            shouldDelete = true;
+          }
+        }
+        if (shouldDelete) {
+          delete latestDirty[fernId];
+          changed = true;
+        }
+      }
+      if (changed) {
+        saveDirtyQueue(latestDirty);
+      }
+    }
+
+    function persistCheckpoint(errorMsg = undefined) {
+      const latestState = loadState();
+      if ((latestState.mappingEpoch || 0) !== startEpoch) {
+        return { reset: true, latestState };
+      }
+      mergeConcurrentToggles(latestState);
+      if (errorMsg !== undefined) {
+        state.lastError = errorMsg;
+      }
+      saveState(state);
+      stateDirty = false;
+      return { reset: false, latestState };
     }
 
     // Lazily fetch existing TickTick tags once per sync and ensure any new Fern tags
@@ -325,6 +577,8 @@ export function createSyncEngine(fern, api) {
     }
 
     try {
+      reportProgress(5, "projects");
+
       // 1. Reconcile TickTick projects <-> Fern lists
       const remoteProjects = await api.listProjects();
       const resetAfterProjects = checkMappingReset();
@@ -334,32 +588,96 @@ export function createSyncEngine(fern, api) {
 
       const fernLists = fern.lists.all();
       const fernListById = new Map();
-      const fernListByName = new Map();
+      const fernListsByName = new Map();
       for (const lst of fernLists) {
         fernListById.set(lst.id, lst);
         // Never match archived or completed Fern lists when linking by name.
         if (lst.archived || lst.completedAt) continue;
         const key = String(lst.name || "").trim().toLowerCase();
-        if (key && !fernListByName.has(key)) {
-          fernListByName.set(key, lst);
+        if (!key) continue;
+        let bucket = fernListsByName.get(key);
+        if (!bucket) {
+          bucket = [];
+          fernListsByName.set(key, bucket);
         }
+        bucket.push(lst);
       }
 
+      const activeRemoteProjects = [];
       const activeRemoteProjectIds = new Set();
       for (const proj of remoteProjects) {
-        if (!proj || !proj.id || proj.closed) continue;
+        if (
+          !proj ||
+          !proj.id ||
+          proj.closed ||
+          isInboxProjectId(String(proj.id)) ||
+          proj.kind === "NOTE"
+        ) {
+          continue;
+        }
+        activeRemoteProjects.push(proj);
         activeRemoteProjectIds.add(proj.id);
-        const prev = state.projects[proj.id];
-        let fernListId =
-          prev && prev.fernListId && fernListById.has(prev.fernListId)
-            ? prev.fernListId
-            : null;
-        const enabled = prev ? prev.enabled !== false : true;
+      }
 
+      // Pass 1a: Preserve existing links first so two same-name TickTick projects never collide.
+      const claimedFernListIds = new Set();
+      const pendingProjectLinks = [];
+      for (const proj of activeRemoteProjects) {
+        const prev = state.projects[proj.id];
+        let enabled = prev ? prev.enabled !== false : true;
+        let fernListId = null;
+
+        if (prev && prev.fernListId) {
+          const existingList = fernListById.get(prev.fernListId);
+          if (existingList && (existingList.archived || existingList.completedAt)) {
+            // Keep link intact so we never spawn a duplicate Fern list, and auto-disable sync.
+            fernListId = existingList.id;
+            claimedFernListIds.add(existingList.id);
+            if (enabled) {
+              enabled = false;
+              stateDirty = true;
+              appendLog(
+                "warn",
+                `Auto-disabled TickTick list "${proj.name}" because the linked Fern list is archived/completed.`
+              );
+            }
+          } else if (existingList && !claimedFernListIds.has(existingList.id)) {
+            fernListId = existingList.id;
+            claimedFernListIds.add(existingList.id);
+            // Pull project rename if the Fern list still carries the previously synced name.
+            if (
+              allowPull &&
+              enabled &&
+              proj.name &&
+              prev.name &&
+              proj.name !== prev.name &&
+              existingList.name === prev.name &&
+              typeof fern.lists.rename === "function"
+            ) {
+              try {
+                fern.lists.rename(existingList.id, proj.name);
+                existingList.name = proj.name;
+                appendLog("info", `↓ Renamed Fern list "${prev.name}" → "${proj.name}".`);
+              } catch (_err) {
+                // Best-effort rename
+              }
+            }
+          }
+        }
+
+        pendingProjectLinks.push({ proj, enabled, fernListId });
+      }
+
+      // Pass 1b: Link remaining active projects to unclaimed active Fern lists or create new ones.
+      for (const entry of pendingProjectLinks) {
+        let { proj, enabled, fernListId } = entry;
         if (!fernListId && enabled) {
-          const matched = fernListByName.get(String(proj.name || "").trim().toLowerCase());
+          const nameKey = String(proj.name || "").trim().toLowerCase();
+          const candidates = fernListsByName.get(nameKey) || [];
+          const matched = candidates.find((c) => !claimedFernListIds.has(c.id));
           if (matched) {
             fernListId = matched.id;
+            claimedFernListIds.add(matched.id);
           } else if (allowPull) {
             const created = fern.lists.create({
               name: proj.name || "TickTick",
@@ -367,7 +685,7 @@ export function createSyncEngine(fern, api) {
             });
             fernListId = created.id;
             fernListById.set(created.id, created);
-            fernListByName.set(String(created.name).trim().toLowerCase(), created);
+            claimedFernListIds.add(created.id);
             appendLog("info", `Created Fern list "${created.name}" from TickTick project.`);
           }
         }
@@ -387,20 +705,32 @@ export function createSyncEngine(fern, api) {
         }
       }
 
-      // 2. Pull open tasks from all enabled TickTick projects + Inbox
+      // 2. Pull open tasks from all enabled TickTick projects + Inbox (bounded concurrency)
+      reportProgress(20, "fetch");
       const remoteById = new Map();
       const fetchedProjectIds = new Set();
+      let inboxFetchSucceeded = false;
 
       if (state.inboxEnabled) {
-        const inboxRes = await api.getInboxData(configuredInboxId || state.inboxProjectId);
-        if (inboxRes.inboxId) {
+        const inboxRes = await api.getInboxData(state.inboxProjectId);
+        if (
+          inboxRes.inboxId &&
+          !state.projects[inboxRes.inboxId] &&
+          (isInboxProjectId(String(inboxRes.inboxId)) || inboxRes.inboxId === state.inboxProjectId)
+        ) {
           state.inboxProjectId = inboxRes.inboxId;
         }
         if (inboxRes.ok) {
+          inboxFetchSucceeded = true;
           if (state.inboxProjectId) fetchedProjectIds.add(state.inboxProjectId);
           for (const t of inboxRes.tasks) {
             if (!t || !t.id) continue;
-            if (!state.inboxProjectId && t.projectId) {
+            if (
+              !state.inboxProjectId &&
+              t.projectId &&
+              isInboxProjectId(String(t.projectId)) &&
+              !state.projects[t.projectId]
+            ) {
               state.inboxProjectId = t.projectId;
               fetchedProjectIds.add(t.projectId);
             }
@@ -409,38 +739,118 @@ export function createSyncEngine(fern, api) {
         }
       }
 
-      for (const [ttPid, meta] of Object.entries(state.projects)) {
-        if (!meta || !meta.enabled || !activeRemoteProjectIds.has(ttPid)) continue;
-        const pdata = await api.getProjectData(ttPid);
-        if (pdata.notFound) continue;
+      const enabledProjectIds = Object.entries(state.projects)
+        .filter(([ttPid, meta]) => meta && meta.enabled && activeRemoteProjectIds.has(ttPid))
+        .map(([ttPid]) => ttPid);
+
+      const projectDataResults = await mapWithConcurrency(
+        enabledProjectIds,
+        PROJECT_FETCH_CONCURRENCY,
+        async (ttPid) => ({ ttPid, pdata: await api.getProjectData(ttPid) })
+      );
+
+      let anyProjectNotFound = false;
+      for (const item of projectDataResults) {
+        if (!item) continue;
+        const { ttPid, pdata } = item;
+        if (pdata.notFound) {
+          anyProjectNotFound = true;
+          continue;
+        }
         fetchedProjectIds.add(ttPid);
         for (const t of pdata.tasks) {
           if (t && t.id) remoteById.set(t.id, t);
         }
       }
 
+      const disabledRemoteProjectIds = [];
+      for (const ttPid of activeRemoteProjectIds) {
+        if (!fetchedProjectIds.has(ttPid)) {
+          disabledRemoteProjectIds.push(ttPid);
+        }
+      }
+      if (
+        !state.inboxEnabled &&
+        state.inboxProjectId &&
+        !fetchedProjectIds.has(state.inboxProjectId)
+      ) {
+        disabledRemoteProjectIds.push(state.inboxProjectId);
+      }
+
+      const allProjectsAccountedFor =
+        !anyProjectNotFound &&
+        disabledRemoteProjectIds.length === 0 &&
+        state.inboxEnabled &&
+        inboxFetchSucceeded;
+
       const resetBeforeReconcile = checkMappingReset();
       if (resetBeforeReconcile) {
         return { ok: false, aborted: true, reason: "mapping_reset", stats, state: resetBeforeReconcile };
       }
 
-      // 3. Snapshot Fern tasks (including deleted & completed so we can detect local deletes/completions)
+      // 3. Snapshot open Fern tasks (+ point-lookup any linked/tombstoned tasks that were completed/deleted)
+      reportProgress(40, "snapshot");
       let allFernTasks = [];
       const fernById = new Map();
       const fernChecklistCache = new Map();
 
+      function prefillChecklistsBatch(tasksList) {
+        if (typeof fern.tasks.checklists !== "function") return;
+        const needIds = [];
+        for (const t of tasksList) {
+          if (!t || !t.id || fernChecklistCache.has(t.id)) continue;
+          if (t.checklist === null || (t.checklist && t.checklist.total === 0)) {
+            fernChecklistCache.set(t.id, []);
+          } else if (t.checklist && t.checklist.total > 0) {
+            needIds.push(t.id);
+          }
+        }
+        if (needIds.length === 0) return;
+        try {
+          const map = fern.tasks.checklists(needIds);
+          if (map && typeof map === "object") {
+            for (const id of needIds) {
+              fernChecklistCache.set(id, Array.isArray(map[id]) ? map[id] : []);
+            }
+          }
+        } catch (_err) {
+          // Fall back to on-demand per-task reads if host batch read fails
+        }
+      }
+
       function refreshFernSnapshot() {
-        allFernTasks = fern.tasks.list({ includeDeleted: true });
+        allFernTasks = fern.tasks.list({ completed: false, includeDeleted: false });
         fernById.clear();
         fernChecklistCache.clear();
         for (const t of allFernTasks) {
           fernById.set(t.id, t);
         }
+        // Point-lookup any linked or tombstoned tasks not present in open tasks
+        // (locally completed, won't-do, or moved to Trash).
+        for (const fid of Object.keys(state.tasks)) {
+          if (!fernById.has(fid)) {
+            const fetched = fern.tasks.get(fid);
+            if (fetched) fernById.set(fid, fetched);
+          }
+        }
+        for (const fid of Object.keys(state.unlinkedFernIds)) {
+          if (!fernById.has(fid)) {
+            const fetched = fern.tasks.get(fid);
+            if (fetched) fernById.set(fid, fetched);
+          }
+        }
+        prefillChecklistsBatch(allFernTasks);
       }
 
       function getChecklist(fernId) {
         if (!fernChecklistCache.has(fernId)) {
-          fernChecklistCache.set(fernId, readFernChecklist(fernId));
+          const task = fernById.get(fernId);
+          // Skip SQLite checklist query when Fern already reports no checklist items.
+          if (task && (task.checklist === null || (task.checklist && task.checklist.total === 0))) {
+            fernChecklistCache.set(fernId, []);
+          } else {
+            fernChecklistCache.set(fernId, readFernChecklist(fernId));
+          }
         }
         return fernChecklistCache.get(fernId);
       }
@@ -452,12 +862,31 @@ export function createSyncEngine(fern, api) {
         const ft = fernById.get(fid);
         if (!ft || ft.deletedAt) {
           delete state.unlinkedFernIds[fid];
+          stateDirty = true;
         }
       }
 
-      // 4. Phase A + B — Reconcile every existing linked task
+      // Prune unlinkedTtIds tombstones once the remote task is no longer open anywhere.
+      if (allProjectsAccountedFor) {
+        for (const ttId of Object.keys(state.unlinkedTtIds)) {
+          if (!remoteById.has(ttId)) {
+            delete state.unlinkedTtIds[ttId];
+            stateDirty = true;
+          }
+        }
+      }
+
+      // 4. Phase A + B — Reconcile every existing linked task (parents before subtasks)
+      reportProgress(55, "reconcile");
       let localMutationsInPhaseAB = false;
-      const linkedFernIds = Object.keys(state.tasks);
+      const pendingPureMoves = [];
+      const linkedFernIds = topoSortLinkedIds(
+        Object.keys(state.tasks),
+        fernById,
+        remoteById,
+        state
+      );
+
       for (const fernId of linkedFernIds) {
         const link = state.tasks[fernId];
         if (!link) continue;
@@ -478,12 +907,14 @@ export function createSyncEngine(fern, api) {
                 }
               }
               unlinkTask(state, fernId);
+              stateDirty = true;
               processedDirtyIds.add(fernId);
             } else if (remoteTask) {
               // pull_only: keep link & dirty queue entry and drop from remoteById so Phase C does not resurrect it.
               remoteById.delete(link.ttId);
             } else if (link.ttProjectId && fetchedProjectIds.has(link.ttProjectId)) {
               unlinkTask(state, fernId);
+              stateDirty = true;
               processedDirtyIds.add(fernId);
             }
             continue;
@@ -507,82 +938,285 @@ export function createSyncEngine(fern, api) {
                 }
               }
               unlinkTask(state, fernId);
+              stateDirty = true;
               processedDirtyIds.add(fernId);
             } else if (remoteTask) {
               // pull_only: prevent Phase C resurrection while preserving pending local completion.
               remoteById.delete(link.ttId);
             } else if (link.ttProjectId && fetchedProjectIds.has(link.ttProjectId)) {
               unlinkTask(state, fernId);
+              stateDirty = true;
               processedDirtyIds.add(fernId);
             }
             continue;
           }
 
-          // Case 3: Local task is open, but remote vanished from open-task lists
+          // Case 3: Local task is open, but remote vanished from fetched open-task lists
           if (!remoteTask) {
-            // Only investigate if the task's known project was actually fetched this round.
-            if (!link.ttProjectId || !fetchedProjectIds.has(link.ttProjectId)) {
+            if (!link.ttProjectId) {
               continue;
             }
+            if (!fetchedProjectIds.has(link.ttProjectId)) {
+              // Black-hole escape: if the task's old TickTick project is disabled/closed/deleted
+              // and the user moved the task in Fern into a live synced list, recover it!
+              const desiredTtPid = resolveTtProjectForFernList(state, localTask.listId);
+              if (
+                allowPush &&
+                desiredTtPid &&
+                desiredTtPid !== link.ttProjectId &&
+                isFernListSynced(state, localTask.listId)
+              ) {
+                const oldProjectStillActive =
+                  activeRemoteProjectIds.has(link.ttProjectId) ||
+                  link.ttProjectId === state.inboxProjectId;
+                if (oldProjectStillActive && typeof api.moveTask === "function") {
+                  try {
+                    const moveRes = await api.moveTask(link.ttProjectId, desiredTtPid, link.ttId);
+                    const localChecklist = getChecklist(fernId);
+                    const ttParentId =
+                      localTask.parentId && state.tasks[localTask.parentId]
+                        ? state.tasks[localTask.parentId].ttId
+                        : null;
+                    await ensureRemoteTags(normalizeFernTask(localTask, localChecklist).tags);
+                    const payload = fernTaskToTtPayload(
+                      localTask,
+                      localChecklist,
+                      desiredTtPid,
+                      link.ttId,
+                      ttParentId
+                    );
+                    const updatedRemote = await api.updateTask(link.ttId, payload);
+                    const finalPid = (updatedRemote && updatedRemote.projectId) || desiredTtPid;
+                    const syncedNorm = normalizeTickTickTask(
+                      updatedRemote && typeof updatedRemote === "object" ? updatedRemote : payload,
+                      resolveFernListForTtProject(state, finalPid),
+                      ttParentId ? localTask.parentId : null
+                    );
+                    const etag =
+                      (updatedRemote && updatedRemote.etag) ||
+                      (Array.isArray(moveRes) && moveRes[0] && moveRes[0].etag) ||
+                      null;
+                    linkTask(
+                      state,
+                      fernId,
+                      link.ttId,
+                      finalPid,
+                      canonicalTaskHash(syncedNorm),
+                      Boolean(syncedNorm.repeat),
+                      etag
+                    );
+                    stateDirty = true;
+                    stats.pushed++;
+                    processedDirtyIds.add(fernId);
+                    appendLog("info", `↑ Moved & synced "${localTask.title}" into active TickTick list.`);
+                  } catch (moveErr) {
+                    if (isAbortingApiError(moveErr)) throw moveErr;
+                    if (moveErr && moveErr.status === 404) {
+                      unlinkTask(state, fernId);
+                      stateDirty = true;
+                    } else {
+                      throw moveErr;
+                    }
+                  }
+                } else {
+                  // Old project was closed/deleted in TickTick; unlink so Phase D pushes to the new synced list.
+                  unlinkTask(state, fernId);
+                  stateDirty = true;
+                  appendLog(
+                    "info",
+                    `Re-queued "${localTask.title}" after old TickTick project was removed.`
+                  );
+                }
+              }
+              continue;
+            }
+
             const probed = await api.getTask(link.ttProjectId, link.ttId);
             if (probed && (Number(probed.status || 0) !== 0 || probed.completedTime)) {
+              const isWontDo = Number(probed.status) === -1;
               if (allowPull) {
-                // Real Fern Store::complete_with_cascaded keeps `fernId` open with advanced
-                // dueDate for recurring tasks and creates completed history snapshot `copyId`.
-                // Never bind `copyId` or rebind open `fernId` to the closed `link.ttId`.
-                fern.tasks.complete(fernId);
-                localMutationsInPhaseAB = true;
-                stats.completed++;
-                appendLog("info", `↓ Completed from TickTick: "${localTask.title}"`);
+                if (isWontDo) {
+                  const updated = fern.tasks.update(fernId, { wontDo: true });
+                  fernById.set(fernId, updated);
+                  localMutationsInPhaseAB = true;
+                  stats.completed++;
+                  appendLog("info", `↓ Marked Won't Do from TickTick: "${localTask.title}"`);
+                } else {
+                  // Real Fern Store::complete_with_cascaded keeps `fernId` open with advanced
+                  // dueDate for recurring tasks and creates completed history snapshot `copyId`.
+                  // Never bind `copyId` or rebind open `fernId` to the closed `link.ttId`.
+                  const compRes = fern.tasks.complete(fernId);
+                  if (compRes && typeof compRes === "object") {
+                    fernById.set(fernId, compRes);
+                    if (Array.isArray(compRes.cascadedIds)) {
+                      for (const cid of compRes.cascadedIds) {
+                        const child = fernById.get(cid);
+                        if (child) {
+                          fernById.set(cid, { ...child, completed: true });
+                        }
+                      }
+                    }
+                  }
+                  localMutationsInPhaseAB = true;
+                  stats.completed++;
+                  appendLog("info", `↓ Completed from TickTick: "${localTask.title}"`);
+                }
                 unlinkTask(state, fernId);
+                stateDirty = true;
                 skipPushFernIds.add(fernId);
                 processedDirtyIds.add(fernId);
+              } else {
+                // push_only: unlink already-closed TickTick task so we don't re-probe it forever.
+                unlinkTask(state, fernId);
+                stateDirty = true;
+                skipPushFernIds.add(fernId);
+                state.unlinkedFernIds[fernId] = Date.now();
+                processedDirtyIds.add(fernId);
+                appendLog(
+                  "info",
+                  `Unlinked "${localTask.title}" (closed in TickTick during push-only mode).`
+                );
               }
             } else if (!probed) {
-              if (allowPull && deletePolicy === "trash") {
+              // Before treating 404 on old projectId as deletion, verify the task was not moved
+              // into a disabled TickTick project.
+              let movedToDisabledPid = null;
+              let closedInDisabled = null;
+              if (
+                disabledRemoteProjectIds.length > 0 &&
+                disabledRemoteProjectIds.length <= MAX_DISABLED_PROJECT_PROBES
+              ) {
+                for (const otherPid of disabledRemoteProjectIds) {
+                  const found = await api.getTask(otherPid, link.ttId);
+                  if (found) {
+                    if (Number(found.status || 0) !== 0 || found.completedTime) {
+                      closedInDisabled = found;
+                    } else {
+                      movedToDisabledPid = otherPid;
+                    }
+                    break;
+                  }
+                }
+              }
+
+              if (movedToDisabledPid) {
+                link.ttProjectId = movedToDisabledPid;
+                stateDirty = true;
+                processedDirtyIds.add(fernId);
+                appendLog(
+                  "info",
+                  `Kept "${localTask.title}" in Fern (moved to a disabled TickTick list).`
+                );
+              } else if (closedInDisabled) {
+                if (allowPull) {
+                  if (Number(closedInDisabled.status) === -1) {
+                    const updated = fern.tasks.update(fernId, { wontDo: true });
+                    fernById.set(fernId, updated);
+                  } else {
+                    const compRes = fern.tasks.complete(fernId);
+                    if (compRes && typeof compRes === "object") fernById.set(fernId, compRes);
+                  }
+                  localMutationsInPhaseAB = true;
+                  stats.completed++;
+                }
+                unlinkTask(state, fernId);
+                stateDirty = true;
+                skipPushFernIds.add(fernId);
+                processedDirtyIds.add(fernId);
+              } else if (
+                disabledRemoteProjectIds.length > MAX_DISABLED_PROJECT_PROBES ||
+                (!state.inboxEnabled && !state.inboxProjectId)
+              ) {
+                // Too many disabled projects (or disabled unknown Inbox) to prove deletion safely:
+                // keep the task in Fern and unlink instead of risking a false Trash.
+                unlinkTask(state, fernId);
+                stateDirty = true;
+                skipPushFernIds.add(fernId);
+                state.unlinkedFernIds[fernId] = Date.now();
+                processedDirtyIds.add(fernId);
+                appendLog(
+                  "warn",
+                  `Unlinked "${localTask.title}" without trashing (not found in synced list; disabled TickTick lists exist).`
+                );
+              } else if (allowPull && deletePolicy === "trash") {
                 fern.tasks.delete(fernId);
                 localMutationsInPhaseAB = true;
                 stats.deleted++;
                 appendLog("info", `↓ Moved to Trash (deleted in TickTick): "${localTask.title}"`);
                 unlinkTask(state, fernId);
+                stateDirty = true;
+                processedDirtyIds.add(fernId);
               } else {
                 appendLog("info", `Unlinked (deleted in TickTick): "${localTask.title}"`);
                 unlinkTask(state, fernId);
+                stateDirty = true;
                 skipPushFernIds.add(fernId);
                 if (allowPull && deletePolicy !== "trash") {
                   state.unlinkedFernIds[fernId] = Date.now();
                 }
+                processedDirtyIds.add(fernId);
               }
-              processedDirtyIds.add(fernId);
             }
             continue;
           }
 
-          // Case 4: Open on both sides — 3-way hash comparison!
+          // Case 4: Open on both sides — 3-way hash comparison (+ O(1) etag fast path)
           const remoteProjectId = remoteTask.projectId || link.ttProjectId;
           const mappedFernListId = resolveFernListForTtProject(state, remoteProjectId);
           const mappedFernParentId = remoteTask.parentId
             ? state.ttToFern[remoteTask.parentId] || null
             : null;
+          const remoteEtag =
+            typeof remoteTask.etag === "string" && remoteTask.etag.length > 0
+              ? remoteTask.etag
+              : null;
 
           const localChecklist = getChecklist(fernId);
           const localNorm = normalizeFernTask(localTask, localChecklist);
-          const remoteNorm = normalizeTickTickTask(remoteTask, mappedFernListId, mappedFernParentId);
-
           const localHash = canonicalTaskHash(localNorm);
+
+          // O(1) etag fast-path: if neither local fields nor remote etag/list/parent changed, skip hashing remote.
+          if (
+            localHash === link.baseHash &&
+            remoteEtag &&
+            link.etag &&
+            remoteEtag === link.etag &&
+            remoteProjectId === link.ttProjectId &&
+            mappedFernListId === localNorm.listId &&
+            mappedFernParentId === localNorm.parentId
+          ) {
+            processedDirtyIds.add(fernId);
+            continue;
+          }
+
+          const remoteNorm = normalizeTickTickTask(remoteTask, mappedFernListId, mappedFernParentId);
           const remoteHash = canonicalTaskHash(remoteNorm);
 
           if (localHash === link.baseHash && remoteHash === link.baseHash) {
             // Unchanged on both sides.
-            if (remoteProjectId && remoteProjectId !== link.ttProjectId) {
-              link.ttProjectId = remoteProjectId;
+            if (
+              (remoteProjectId && remoteProjectId !== link.ttProjectId) ||
+              (remoteEtag && remoteEtag !== link.etag)
+            ) {
+              link.ttProjectId = remoteProjectId || link.ttProjectId;
+              link.etag = remoteEtag;
+              stateDirty = true;
             }
             processedDirtyIds.add(fernId);
             continue;
           }
 
           if (localHash === remoteHash) {
-            linkTask(state, fernId, link.ttId, remoteProjectId, localHash, Boolean(localNorm.repeat));
+            linkTask(
+              state,
+              fernId,
+              link.ttId,
+              remoteProjectId,
+              localHash,
+              Boolean(localNorm.repeat),
+              remoteEtag
+            );
+            stateDirty = true;
             processedDirtyIds.add(fernId);
             continue;
           }
@@ -605,52 +1239,131 @@ export function createSyncEngine(fern, api) {
               // Last-Write-Wins comparing Fern modifiedAt/createdAt vs TickTick modifiedTime
               const localMs = Number(localTask.modifiedAt || localTask.createdAt || 0);
               const remoteMs = parseModifiedMs(remoteTask);
-              action = localMs >= remoteMs ? (allowPush ? "push" : "pull") : (allowPull ? "pull" : "push");
+              if (remoteMs === 0) {
+                action = allowPush ? "push" : allowPull ? "pull" : "none";
+                appendLog(
+                  "warn",
+                  `Conflict on "${localTask.title}" (TickTick omitted modifiedTime) -> fallback to ${action}.`
+                );
+              } else {
+                action =
+                  localMs >= remoteMs
+                    ? allowPush
+                      ? "push"
+                      : "pull"
+                    : allowPull
+                      ? "pull"
+                      : "push";
+                appendLog(
+                  "warn",
+                  `Conflict on "${localTask.title}" -> resolved via ${action} (${conflictPolicy}).`
+                );
+              }
             }
-            appendLog(
-              "warn",
-              `Conflict on "${localTask.title}" -> resolved via ${action} (${conflictPolicy}).`
-            );
+            if (conflictPolicy !== "lww") {
+              appendLog(
+                "warn",
+                `Conflict on "${localTask.title}" -> resolved via ${action} (${conflictPolicy}).`
+              );
+            }
           }
 
           if (action === "pull") {
             const patch = normalizedToFernPatch(remoteNorm);
-            const updated = fern.tasks.update(fernId, patch);
-            localMutationsInPhaseAB = true;
+            // Omit unchanged `repeat` so Fern's Store::set_repeat never auto-assigns dueDate=today
+            // to an undated recurring TickTick task.
+            if (remoteNorm.repeat === localNorm.repeat) {
+              delete patch.repeat;
+            }
+            let updated = fern.tasks.update(fernId, patch);
+            if (remoteNorm.repeat && !remoteNorm.dueDate && updated.dueDate) {
+              updated = fern.tasks.update(fernId, { dueDate: null });
+            }
             fernById.set(fernId, updated);
             fernChecklistCache.set(fernId, remoteNorm.checklist);
             const finalHash = canonicalTaskHash(normalizeFernTask(updated, remoteNorm.checklist));
-            linkTask(state, fernId, link.ttId, remoteProjectId, finalHash, Boolean(remoteNorm.repeat));
+            linkTask(
+              state,
+              fernId,
+              link.ttId,
+              remoteProjectId,
+              finalHash,
+              Boolean(remoteNorm.repeat),
+              remoteEtag
+            );
+            stateDirty = true;
             stats.pulled++;
             appendLog("info", `↓ Updated in Fern: "${updated.title}"`);
             processedDirtyIds.add(fernId);
           } else if (action === "push") {
             // If the task was moved to an unsynced Fern list, unlink instead of pushing to a stale project
-            // and record a remote tombstone so Phase C does not re-import a duplicate on the next sync.
+            // and record a remote tombstone (with fernId so moving back re-links cleanly without duplicates).
             if (!isFernListSynced(state, localTask.listId)) {
               const prevTtId = link.ttId;
               unlinkTask(state, fernId);
               if (prevTtId) {
-                state.unlinkedTtIds[prevTtId] = Date.now();
+                state.unlinkedTtIds[prevTtId] = {
+                  at: Date.now(),
+                  fernId,
+                  ttProjectId: remoteProjectId || null,
+                };
                 remoteById.delete(prevTtId);
               }
+              stateDirty = true;
               skipPushFernIds.add(fernId);
               appendLog("info", `Unlinked "${localTask.title}" (moved to unsynced list).`);
               processedDirtyIds.add(fernId);
               continue;
             }
-            const targetTtPid = resolveTtProjectForFernList(state, localTask.listId) || remoteProjectId;
+
+            let targetTtPid;
+            if (localTask.listId === null) {
+              targetTtPid = resolveTtProjectForFernList(state, null);
+              if (!targetTtPid) {
+                if (remoteProjectId && isInboxProjectId(String(remoteProjectId))) {
+                  targetTtPid = remoteProjectId;
+                  state.inboxProjectId = remoteProjectId;
+                } else {
+                  appendLog(
+                    "warn",
+                    `Skipped moving "${localTask.title}" to Inbox because TickTick Inbox ID is not discovered yet.`
+                  );
+                  continue;
+                }
+              }
+            } else {
+              targetTtPid = resolveTtProjectForFernList(state, localTask.listId) || remoteProjectId;
+            }
+
             const ttParentId =
               localTask.parentId && state.tasks[localTask.parentId]
                 ? state.tasks[localTask.parentId].ttId
                 : null;
+
+            const isListMove =
+              Boolean(targetTtPid && remoteProjectId && targetTtPid !== remoteProjectId);
+            const isPureListMove =
+              isListMove &&
+              typeof api.moveTask === "function" &&
+              canonicalTaskHash({ ...localNorm, listId: null }) ===
+                canonicalTaskHash({ ...remoteNorm, listId: null });
+
+            if (isPureListMove) {
+              pendingPureMoves.push({
+                fernId,
+                ttId: link.ttId,
+                fromPid: remoteProjectId,
+                toPid: targetTtPid,
+                localHash,
+                isRecurring: Boolean(localNorm.repeat),
+                remoteEtag,
+                title: localTask.title,
+              });
+              continue;
+            }
+
             await ensureRemoteTags(localNorm.tags);
-            if (
-              targetTtPid &&
-              remoteProjectId &&
-              targetTtPid !== remoteProjectId &&
-              typeof api.moveTask === "function"
-            ) {
+            if (isListMove && typeof api.moveTask === "function") {
               await api.moveTask(remoteProjectId, targetTtPid, link.ttId);
             }
             const payload = fernTaskToTtPayload(
@@ -658,11 +1371,18 @@ export function createSyncEngine(fern, api) {
               localChecklist,
               targetTtPid,
               link.ttId,
-              ttParentId
+              ttParentId,
+              remoteTask.items
             );
             const updatedRemote = await api.updateTask(link.ttId, payload);
             const finalTtPid = (updatedRemote && updatedRemote.projectId) || targetTtPid;
-            if (!state.inboxProjectId && localTask.listId === null && finalTtPid) {
+            if (
+              !state.inboxProjectId &&
+              localTask.listId === null &&
+              finalTtPid &&
+              isInboxProjectId(String(finalTtPid)) &&
+              !state.projects[finalTtPid]
+            ) {
               state.inboxProjectId = finalTtPid;
             }
             const syncedRemoteObj =
@@ -673,7 +1393,19 @@ export function createSyncEngine(fern, api) {
               syncedRemoteObj.parentId ? state.ttToFern[syncedRemoteObj.parentId] || null : null
             );
             const syncedHash = canonicalTaskHash(syncedNorm);
-            linkTask(state, fernId, link.ttId, finalTtPid, syncedHash, Boolean(syncedNorm.repeat));
+            const nextEtag =
+              (updatedRemote && typeof updatedRemote.etag === "string" && updatedRemote.etag) ||
+              null;
+            linkTask(
+              state,
+              fernId,
+              link.ttId,
+              finalTtPid,
+              syncedHash,
+              Boolean(syncedNorm.repeat),
+              nextEtag
+            );
+            stateDirty = true;
             stats.pushed++;
             appendLog("info", `↑ Updated in TickTick: "${localTask.title}"`);
             processedDirtyIds.add(fernId);
@@ -692,10 +1424,97 @@ export function createSyncEngine(fern, api) {
         }
       }
 
-      // Refresh Fern snapshot after Phase A/B mutations (completions, recurring dueDate advances,
-      // deletions, updates) so Phase C dedup and Phase D push never read stale pre-completion data.
+      // Flush pure list-only moves (single move via moveTask; multiple moves batched via moveTasks).
+      if (pendingPureMoves.length === 1) {
+        const m = pendingPureMoves[0];
+        try {
+          const moveRes = await api.moveTask(m.fromPid, m.toPid, m.ttId);
+          const movedEtag =
+            (Array.isArray(moveRes) && moveRes[0] && moveRes[0].etag) || m.remoteEtag;
+          linkTask(state, m.fernId, m.ttId, m.toPid, m.localHash, m.isRecurring, movedEtag);
+          stateDirty = true;
+          stats.pushed++;
+          processedDirtyIds.add(m.fernId);
+          appendLog("info", `↑ Moved in TickTick: "${m.title}"`);
+        } catch (err) {
+          if (isAbortingApiError(err)) throw err;
+          stats.errors++;
+          appendLog(
+            "error",
+            `Move failed for "${m.title}": ${String(err && err.message ? err.message : err)}`
+          );
+        }
+      } else if (pendingPureMoves.length > 1) {
+        if (typeof api.moveTasks === "function") {
+          try {
+            const batchRes = await api.moveTasks(
+              pendingPureMoves.map((m) => ({
+                fromProjectId: m.fromPid,
+                toProjectId: m.toPid,
+                taskId: m.ttId,
+              }))
+            );
+            const etagById = new Map();
+            if (Array.isArray(batchRes)) {
+              for (const r of batchRes) {
+                if (r && r.id && r.etag) etagById.set(r.id, r.etag);
+              }
+            }
+            for (const m of pendingPureMoves) {
+              const movedEtag = etagById.get(m.ttId) || m.remoteEtag;
+              linkTask(state, m.fernId, m.ttId, m.toPid, m.localHash, m.isRecurring, movedEtag);
+              stateDirty = true;
+              stats.pushed++;
+              processedDirtyIds.add(m.fernId);
+            }
+            appendLog("info", `↑ Moved ${pendingPureMoves.length} task(s) between TickTick lists.`);
+          } catch (err) {
+            if (isAbortingApiError(err)) throw err;
+            stats.errors += pendingPureMoves.length;
+            appendLog(
+              "error",
+              `Batch move failed: ${String(err && err.message ? err.message : err)}`
+            );
+          }
+        } else {
+          for (const m of pendingPureMoves) {
+            try {
+              const moveRes = await api.moveTask(m.fromPid, m.toPid, m.ttId);
+              const movedEtag =
+                (Array.isArray(moveRes) && moveRes[0] && moveRes[0].etag) || m.remoteEtag;
+              linkTask(state, m.fernId, m.ttId, m.toPid, m.localHash, m.isRecurring, movedEtag);
+              stateDirty = true;
+              stats.pushed++;
+              processedDirtyIds.add(m.fernId);
+              appendLog("info", `↑ Moved in TickTick: "${m.title}"`);
+            } catch (err) {
+              if (isAbortingApiError(err)) throw err;
+              stats.errors++;
+              appendLog(
+                "error",
+                `Move failed for "${m.title}": ${String(err && err.message ? err.message : err)}`
+              );
+            }
+          }
+        }
+      }
+
+      // Checkpoint Phase A/B mutations so any subsequent 429/error in Phase C/D never loses
+      // already-completed unlinks or updates (preventing duplicate recurring completions).
+      if (stateDirty) {
+        const cp = persistCheckpoint();
+        if (cp.reset) {
+          return { ok: false, aborted: true, reason: "mapping_reset", stats, state: cp.latestState };
+        }
+      }
+
+      // Refresh Fern snapshot only when Phase A/B completed/deleted tasks (which can advance
+      // recurring tasks, spawn history copies, or cascade subtasks).
       if (localMutationsInPhaseAB) {
         refreshFernSnapshot();
+      } else {
+        // Keep allFernTasks aligned with any in-place Phase A/B pull updates.
+        allFernTasks = Array.from(fernById.values());
       }
 
       const resetBeforePullPush = checkMappingReset();
@@ -704,6 +1523,7 @@ export function createSyncEngine(fern, api) {
       }
 
       // 5. Phase C — Pull unlinked open tasks from TickTick into Fern (with smart dedup)
+      reportProgress(75, "pull");
       if (allowPull) {
         const unlinkedRemote = [];
         for (const [ttId, ttTask] of remoteById.entries()) {
@@ -772,8 +1592,11 @@ export function createSyncEngine(fern, api) {
               ttTask.id,
               ttPid,
               baseHash,
-              Boolean(norm.repeat || dup.repeat)
+              Boolean(norm.repeat || dup.repeat),
+              ttTask.etag || null
             );
+            stateDirty = true;
+            processedDirtyIds.add(dup.id);
             stats.linked++;
             appendLog("info", `↔ Linked existing task (no duplicate): "${dup.title}"`);
           } else {
@@ -789,12 +1612,25 @@ export function createSyncEngine(fern, api) {
           fern.batch(() => {
             for (const entry of toCreate) {
               const fernParentId = entry.ttTask.parentId
-                ? state.ttToFern[entry.ttTask.parentId] || batchTtToFern.get(entry.ttTask.parentId) || null
+                ? state.ttToFern[entry.ttTask.parentId] ||
+                  batchTtToFern.get(entry.ttTask.parentId) ||
+                  null
                 : null;
-              const patch = normalizedToFernPatch({ ...entry.norm, parentId: fernParentId });
-              const created = fern.tasks.create(patch);
+              // Create top-level first, then attach parentId in a guarded update so a single
+              // depth>4 or Kind::Note parent violation never rolls back the whole batch.
+              const createPatch = normalizedToFernPatch({ ...entry.norm, parentId: null });
+              const created = fern.tasks.create(createPatch);
               if (fernParentId && created.parentId !== fernParentId) {
-                fern.tasks.update(created.id, { parentId: fernParentId });
+                try {
+                  fern.tasks.update(created.id, { parentId: fernParentId });
+                } catch (parentErr) {
+                  appendLog(
+                    "warn",
+                    `Imported "${entry.norm.title}" at top level (parent link rejected: ${String(
+                      parentErr && parentErr.message ? parentErr.message : parentErr
+                    )}).`
+                  );
+                }
               }
               const fresh = fern.tasks.get(created.id) || created;
               const hash = canonicalTaskHash(normalizeFernTask(fresh, entry.norm.checklist));
@@ -806,6 +1642,7 @@ export function createSyncEngine(fern, api) {
                 ttPid: entry.ttPid,
                 hash,
                 isRecurring: Boolean(entry.norm.repeat),
+                etag: entry.ttTask.etag || null,
               });
             }
           });
@@ -814,14 +1651,31 @@ export function createSyncEngine(fern, api) {
             fernById.set(item.fresh.id, item.fresh);
             fernChecklistCache.set(item.fresh.id, item.checklist);
             allFernTasks.push(item.fresh);
-            linkTask(state, item.fresh.id, item.ttId, item.ttPid, item.hash, item.isRecurring);
+            linkTask(
+              state,
+              item.fresh.id,
+              item.ttId,
+              item.ttPid,
+              item.hash,
+              item.isRecurring,
+              item.etag
+            );
+            stateDirty = true;
             stats.pulled++;
           }
           appendLog("info", `↓ Imported ${batchPending.length} new task(s) from TickTick.`);
         }
+
+        if (stateDirty) {
+          const cp = persistCheckpoint();
+          if (cp.reset) {
+            return { ok: false, aborted: true, reason: "mapping_reset", stats, state: cp.latestState };
+          }
+        }
       }
 
       // 6. Phase D — Push unlinked open Fern tasks in enabled lists to TickTick
+      reportProgress(88, "push");
       if (allowPush) {
         const unlinkedLocal = [];
         for (const ft of allFernTasks) {
@@ -849,6 +1703,7 @@ export function createSyncEngine(fern, api) {
         const targetByFernId = new Map(unlinkedLocal.map((x) => [x.task.id, x.targetTtPid]));
 
         let pushedInPhaseD = 0;
+        let sinceLastCheckpoint = 0;
         for (const ft of orderedLocal) {
           try {
             const targetTtPid = targetByFernId.get(ft.id);
@@ -858,22 +1713,103 @@ export function createSyncEngine(fern, api) {
                 : null;
             const checklist = getChecklist(ft.id);
             await ensureRemoteTags(normalizeFernTask(ft, checklist).tags);
-            const payload = fernTaskToTtPayload(ft, checklist, targetTtPid, null, ttParentId);
-            const created = await api.createTask(payload);
-            const resolvedPid = created.projectId || targetTtPid;
-            if (!state.inboxProjectId && ft.listId === null && resolvedPid) {
-              state.inboxProjectId = resolvedPid;
+
+            // If this Fern task was previously moved to an unsynced list and moved BACK to a
+            // synced list while its original TickTick copy still exists, re-link & update it
+            // instead of creating a duplicate!
+            const returning = findUnlinkedTombstoneForFernTask(state, ft.id, remoteById);
+            if (returning) {
+              const fromPid =
+                returning.remoteTask.projectId || returning.meta.ttProjectId || null;
+              const destPid = targetTtPid || fromPid;
+              if (
+                destPid &&
+                fromPid &&
+                destPid !== fromPid &&
+                typeof api.moveTask === "function"
+              ) {
+                await api.moveTask(fromPid, destPid, returning.ttId);
+              }
+              const payload = fernTaskToTtPayload(
+                ft,
+                checklist,
+                destPid,
+                returning.ttId,
+                ttParentId,
+                returning.remoteTask.items
+              );
+              const updatedRemote = await api.updateTask(returning.ttId, payload);
+              const resolvedPid = (updatedRemote && updatedRemote.projectId) || destPid;
+              const syncedObj =
+                updatedRemote && typeof updatedRemote === "object" ? updatedRemote : payload;
+              const syncedNorm = normalizeTickTickTask(
+                syncedObj,
+                resolveFernListForTtProject(state, resolvedPid),
+                syncedObj.parentId ? state.ttToFern[syncedObj.parentId] || null : null
+              );
+              linkTask(
+                state,
+                ft.id,
+                returning.ttId,
+                resolvedPid,
+                canonicalTaskHash(syncedNorm),
+                Boolean(syncedNorm.repeat || ft.repeat),
+                (updatedRemote && updatedRemote.etag) || null
+              );
+              stateDirty = true;
+              processedDirtyIds.add(ft.id);
+              stats.pushed++;
+              pushedInPhaseD++;
+              sinceLastCheckpoint++;
+              appendLog("info", `↔ Re-linked & synced returned task: "${ft.title}"`);
+            } else {
+              const payload = fernTaskToTtPayload(ft, checklist, targetTtPid, null, ttParentId);
+              const created = await api.createTask(payload);
+              const resolvedPid = created.projectId || targetTtPid;
+              if (
+                !state.inboxProjectId &&
+                ft.listId === null &&
+                resolvedPid &&
+                isInboxProjectId(String(resolvedPid)) &&
+                !state.projects[resolvedPid]
+              ) {
+                state.inboxProjectId = resolvedPid;
+              }
+              const syncedNorm = normalizeTickTickTask(
+                created,
+                resolveFernListForTtProject(state, resolvedPid),
+                created.parentId ? state.ttToFern[created.parentId] || null : null
+              );
+              const hash = canonicalTaskHash(syncedNorm);
+              linkTask(
+                state,
+                ft.id,
+                created.id,
+                resolvedPid,
+                hash,
+                Boolean(syncedNorm.repeat || ft.repeat),
+                created.etag || null
+              );
+              stateDirty = true;
+              processedDirtyIds.add(ft.id);
+              stats.pushed++;
+              pushedInPhaseD++;
+              sinceLastCheckpoint++;
             }
-            const syncedNorm = normalizeTickTickTask(
-              created,
-              resolveFernListForTtProject(state, resolvedPid),
-              created.parentId ? state.ttToFern[created.parentId] || null : null
-            );
-            const hash = canonicalTaskHash(syncedNorm);
-            linkTask(state, ft.id, created.id, resolvedPid, hash, Boolean(syncedNorm.repeat || ft.repeat));
-            processedDirtyIds.add(ft.id);
-            stats.pushed++;
-            pushedInPhaseD++;
+
+            if (sinceLastCheckpoint >= PHASE_D_CHECKPOINT_INTERVAL) {
+              sinceLastCheckpoint = 0;
+              const cp = persistCheckpoint();
+              if (cp.reset) {
+                return {
+                  ok: false,
+                  aborted: true,
+                  reason: "mapping_reset",
+                  stats,
+                  state: cp.latestState,
+                };
+              }
+            }
           } catch (err) {
             if (isAbortingApiError(err)) {
               throw err;
@@ -890,53 +1826,45 @@ export function createSyncEngine(fern, api) {
         }
       }
 
-      // 7. Merge concurrent state toggles / resetMapping and dirty queue events before saving
+      // 7. Final save & dirty queue cleanup
+      reportProgress(100, "done");
       const latestState = loadState();
       if ((latestState.mappingEpoch || 0) !== startEpoch) {
         appendLog("warn", "Sync finished after mapping reset — discarded stale mapping updates.");
         return { ok: false, aborted: true, reason: "mapping_reset", stats, state: latestState };
       }
 
-      const latestInboxEnabled = latestState.inboxEnabled !== false;
-      if (latestInboxEnabled !== initialInboxEnabled) {
-        state.inboxEnabled = latestInboxEnabled;
-      }
-      for (const [ttPid, latestMeta] of Object.entries(latestState.projects || {})) {
-        if (!state.projects[ttPid]) continue;
-        const latestEn = latestMeta ? latestMeta.enabled !== false : true;
-        if (!initialProjectEnabled.has(ttPid) || latestEn !== initialProjectEnabled.get(ttPid)) {
-          state.projects[ttPid].enabled = latestEn;
-        }
-      }
-
+      mergeConcurrentToggles(latestState);
       state.lastSyncAt = Date.now();
       state.lastSyncSummary = stats;
       state.lastError = stats.errors > 0 ? `${stats.errors} item(s) had sync errors (see log)` : null;
       saveState(state);
+      stateDirty = false;
 
-      // Only delete dirty entries that were actually processed AND have not been superseded concurrently.
-      const latestDirty = loadDirtyQueue();
-      for (const fernId of processedDirtyIds) {
-        const snap = dirtySnapshot[fernId];
-        const cur = latestDirty[fernId];
-        if (!cur || !snap) continue;
-        if (cur.seq === snap.seq && cur.at === snap.at && cur.op === snap.op) {
-          delete latestDirty[fernId];
-        }
-      }
-      saveDirtyQueue(latestDirty);
+      flushProcessedDirty(fernById);
 
       return { ok: true, stats, state };
     } catch (err) {
       const msg = String(err && err.message ? err.message : err);
-      // Reload persisted state from storage so rolled-back batch links or partial in-memory
-      // state are NEVER persisted on failure.
+      appendLog("error", `Sync failed: ${msg}`);
+
+      // Persist already-committed Phase A/B, Phase C, and Phase D links (note: rolled-back
+      // fern.batch creations are NEVER added to `state` until after `fern.batch` succeeds!).
+      if (stateDirty) {
+        const cp = persistCheckpoint(msg);
+        if (!cp.reset) {
+          flushProcessedDirty(null);
+          return { ok: false, error: msg, stats, state };
+        }
+        return { ok: false, error: msg, stats, state: cp.latestState };
+      }
+
       const persisted = loadState();
       persisted.lastError = msg;
       saveState(persisted);
-      appendLog("error", `Sync failed: ${msg}`);
       return { ok: false, error: msg, stats, state: persisted };
     } finally {
+      flushLogBuffer();
       syncing = false;
     }
   }
@@ -945,33 +1873,38 @@ export function createSyncEngine(fern, api) {
     if (syncing) {
       return { ok: false, skipped: true, reason: "already_running" };
     }
-    const lists = fern.lists.all();
-    const lst = lists.find((l) => l && l.id === fernListId && !l.archived && !l.completedAt);
-    if (!lst) {
-      return { ok: false, error: "List not found" };
-    }
-    const state = loadState();
-    for (const [ttPid, meta] of Object.entries(state.projects || {})) {
-      if (meta && meta.fernListId === fernListId) {
-        meta.enabled = true;
-        saveState(state);
-        return { ok: true, projectId: ttPid, state };
+    syncing = true;
+    try {
+      const lists = fern.lists.all();
+      const lst = lists.find((l) => l && l.id === fernListId && !l.archived && !l.completedAt);
+      if (!lst) {
+        return { ok: false, error: "List not found" };
       }
+      const state = loadState();
+      for (const [ttPid, meta] of Object.entries(state.projects || {})) {
+        if (meta && meta.fernListId === fernListId) {
+          meta.enabled = true;
+          saveState(state);
+          return { ok: true, projectId: ttPid, state };
+        }
+      }
+      if (typeof api.createProject !== "function") {
+        return { ok: false, error: "TickTick project creation unavailable" };
+      }
+      const created = await api.createProject(lst.name, lst.color || null);
+      const latest = loadState();
+      latest.projects[created.id] = {
+        fernListId: lst.id,
+        name: created.name || lst.name,
+        color: created.color || lst.color || null,
+        enabled: true,
+      };
+      saveState(latest);
+      appendLog("info", `↑ Created TickTick list "${lst.name}" and enabled sync.`);
+      return { ok: true, projectId: created.id, state: latest };
+    } finally {
+      syncing = false;
     }
-    if (typeof api.createProject !== "function") {
-      return { ok: false, error: "TickTick project creation unavailable" };
-    }
-    const created = await api.createProject(lst.name, lst.color || null);
-    const latest = loadState();
-    latest.projects[created.id] = {
-      fernListId: lst.id,
-      name: created.name || lst.name,
-      color: created.color || lst.color || null,
-      enabled: true,
-    };
-    saveState(latest);
-    appendLog("info", `↑ Created TickTick list "${lst.name}" and enabled sync.`);
-    return { ok: true, projectId: created.id, state: latest };
   }
 
   return {

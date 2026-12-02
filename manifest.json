@@ -1,7 +1,7 @@
 {
   "id": "com.fern.ticktick-sync",
   "name": "TickTick Sync",
-  "version": "0.1.2-beta",
+  "version": "0.2.0-beta",
   "api_version": 1,
   "min_fern_version": "0.2.0",
   "description": "Two-way sync of lists and tasks with TickTick (OAuth 2.0).",
@@ -52,18 +52,22 @@
       "key": "client_id",
       "type": "text",
       "label": "Client ID",
+      "description": "OAuth Client ID from developer.ticktick.com/manage (set Redirect URL to http://127.0.0.1:18481/callback).",
       "placeholder": "Paste from developer.ticktick.com/manage",
       "default": ""
     },
     {
       "key": "client_secret",
       "type": "secret",
-      "label": "Client Secret"
+      "label": "Client Secret",
+      "description": "Stored encrypted in Fern SecretsVault and never exposed to plugin JavaScript.",
+      "placeholder": "Paste Client Secret from TickTick Developer Portal"
     },
     {
       "key": "sync_direction",
       "type": "select",
       "label": "Sync Mode",
+      "description": "Controls whether changes sync in both directions or only pull/push one way.",
       "options": [
         { "label": "Two-way (Recommended)", "value": "two_way" },
         { "label": "TickTick → Fern only", "value": "pull_only" },
@@ -75,6 +79,7 @@
       "key": "sync_interval_min",
       "type": "select",
       "label": "Auto-Sync",
+      "description": "Background sync interval and debounced push after local edits.",
       "options": [
         { "label": "Every 5 minutes", "value": "5" },
         { "label": "Every 2 minutes", "value": "2" },
@@ -87,6 +92,7 @@
       "key": "conflict_policy",
       "type": "select",
       "label": "Conflict Policy",
+      "description": "How to resolve tasks edited on both Fern and TickTick between syncs.",
       "options": [
         { "label": "Last-Write-Wins (Recommended)", "value": "lww" },
         { "label": "Fern wins", "value": "fern_wins" },
@@ -98,6 +104,7 @@
       "key": "delete_policy",
       "type": "select",
       "label": "When Deleted in TickTick",
+      "description": "Choose whether tasks deleted in TickTick are moved to Fern Trash or only unlinked.",
       "options": [
         { "label": "Move to Trash in Fern", "value": "trash" },
         { "label": "Unlink only (keep in Fern)", "value": "unlink" }

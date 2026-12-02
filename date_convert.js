@@ -458,16 +458,34 @@ export function normalizeRepeat(raw) {
 
 /**
  * Formats a normalized Fern repeat string for TickTick's `repeatFlag` field.
- * Preserves `ERULE:` and `LUNAR:` prefixes verbatim and prefixes standard rules with `RRULE:`.
+ * Preserves `ERULE:` and `LUNAR:` prefixes verbatim, converts Fern custom `X-DATES`
+ * back to TickTick `ERULE:NAME=CUSTOM;BYDATE=...`, maps `X-SKIP=WEEKEND` to
+ * `TT_SKIP=WEEKEND`, and prefixes standard rules with `RRULE:`.
  */
 export function formatRepeatForTickTick(normRepeat) {
   if (!normRepeat || typeof normRepeat !== "string") return "";
   const trimmed = normRepeat.trim();
   if (!trimmed) return "";
-  if (trimmed.startsWith("ERULE:") || trimmed.startsWith("LUNAR:") || trimmed.startsWith("RRULE:")) {
-    return trimmed;
+
+  const ttSkipNormalized = trimmed.replace(/;X-SKIP=WEEKEND\b/g, ";TT_SKIP=WEEKEND");
+  if (
+    ttSkipNormalized.startsWith("ERULE:") ||
+    ttSkipNormalized.startsWith("LUNAR:") ||
+    ttSkipNormalized.startsWith("RRULE:")
+  ) {
+    return ttSkipNormalized;
   }
-  return `RRULE:${trimmed}`;
+
+  // Convert Fern's canonical custom-dates rule back into TickTick's ERULE:NAME=CUSTOM.
+  const customMatch =
+    /^FREQ=DAILY;INTERVAL=1((?:;(?:TT_SKIP|X-SKIP)=[^;]+)?(?:;X-FROM=COMPLETION)?);X-DATES=([0-9,]+)$/.exec(
+      ttSkipNormalized
+    );
+  if (customMatch) {
+    return `ERULE:NAME=CUSTOM;BYDATE=${customMatch[2]}${customMatch[1]}`;
+  }
+
+  return `RRULE:${ttSkipNormalized}`;
 }
 
 export function normalizeTitle(title) {
@@ -556,7 +574,8 @@ export function normalizeTickTickTask(ttTask, fernListId = null, fernParentId = 
         endTime = null;
       }
     } else if (due.ms > start.ms) {
-      endDate = due.date;
+      // Single-day timed blocks use endDate=null + endTime="HH:MM" (matching Fern Calendar).
+      endDate = due.date === start.date ? null : due.date;
       endTime = due.time;
     }
   } else if (due) {
@@ -568,23 +587,34 @@ export function normalizeTickTickTask(ttTask, fernListId = null, fernParentId = 
   }
 
   const allDayFlag = dueTime == null;
-  const reminders = Array.isArray(ttTask.reminders)
-    ? dedupSortedNumbers(
-        ttTask.reminders
-          .map((r) => ttReminderToMinutes(r, allDayFlag))
-          .filter((v) => v !== null)
-      )
-    : [];
+  const reminders =
+    dueDate && Array.isArray(ttTask.reminders)
+      ? dedupSortedNumbers(
+          ttTask.reminders
+            .map((r) => ttReminderToMinutes(r, allDayFlag))
+            .filter((v) => v !== null)
+        )
+      : [];
 
-  const notes =
-    typeof ttTask.content === "string" && ttTask.content.length > 0
+  const checklist = normalizeChecklist(ttTask.items);
+  const isChecklist = checklist.length > 0 || ttTask.kind === "CHECKLIST";
+  const hasDesc = typeof ttTask.desc === "string" && ttTask.desc.length > 0;
+  const hasContent = typeof ttTask.content === "string" && ttTask.content.length > 0;
+  // TickTick stores checklist descriptions in `desc` and plain task notes in `content`.
+  const notes = isChecklist
+    ? hasDesc
+      ? ttTask.desc
+      : hasContent
+        ? ttTask.content
+        : ""
+    : hasContent
       ? ttTask.content
-      : typeof ttTask.desc === "string"
+      : hasDesc
         ? ttTask.desc
         : "";
 
   return {
-    title: normalizeTitle(ttTask.title),
+    title: normalizeTitle(ttTask.title) || "Untitled",
     notes: notes.trim(),
     listId: fernListId || null,
     parentId: fernParentId || null,
@@ -595,7 +625,7 @@ export function normalizeTickTickTask(ttTask, fernListId = null, fernParentId = 
     endTime,
     repeat: normalizeRepeat(ttTask.repeatFlag || ttTask.repeat),
     tags: normalizeTags(ttTask.tags),
-    checklist: normalizeChecklist(ttTask.items),
+    checklist,
     reminders,
     completed: Number(ttTask.status || 0) !== 0,
   };
@@ -605,24 +635,44 @@ export function normalizeTickTickTask(ttTask, fernListId = null, fernParentId = 
  * Extracts the exact same canonical representation from a Fern task + checklist array.
  */
 export function normalizeFernTask(fernTask, checklistItems = []) {
-  const reminders = Array.isArray(fernTask.reminders)
-    ? dedupSortedNumbers(
-        fernTask.reminders
-          .map((n) => Math.round(Number(n)))
-          .filter((n) => Number.isFinite(n))
-      )
-    : [];
+  const dueDate = fernTask.dueDate || null;
+  const dueTime = dueDate ? fernTask.dueTime || null : null;
+  const endDate =
+    dueDate && fernTask.endDate && fernTask.endDate > dueDate ? fernTask.endDate : null;
+  let endTime = null;
+  if (dueDate) {
+    if (endDate) {
+      if (fernTask.endTime) {
+        endTime = fernTask.endTime;
+      } else if (dueTime) {
+        // Multi-day timed tasks without explicit endTime push `dueTime` as the end time.
+        endTime = dueTime;
+      }
+    } else if (dueTime && fernTask.endTime && fernTask.endTime > dueTime) {
+      // Single-day timed block (e.g. Fern Calendar resize_timed_range).
+      endTime = fernTask.endTime;
+    }
+  }
+
+  const reminders =
+    dueDate && Array.isArray(fernTask.reminders)
+      ? dedupSortedNumbers(
+          fernTask.reminders
+            .map((n) => Math.round(Number(n)))
+            .filter((n) => Number.isFinite(n))
+        )
+      : [];
 
   return {
-    title: normalizeTitle(fernTask.title),
+    title: normalizeTitle(fernTask.title) || "Untitled",
     notes: String(fernTask.notes || "").trim(),
     listId: fernTask.listId || null,
     parentId: fernTask.parentId || null,
     priority: ttPriorityToFern(fernPriorityToTt(fernTask.priority)),
-    dueDate: fernTask.dueDate || null,
-    dueTime: fernTask.dueTime || null,
-    endDate: fernTask.endDate || null,
-    endTime: fernTask.endTime || null,
+    dueDate,
+    dueTime,
+    endDate,
+    endTime,
     repeat: normalizeRepeat(fernTask.repeat),
     tags: normalizeTags(fernTask.tags),
     checklist: normalizeChecklist(checklistItems),
@@ -688,22 +738,34 @@ export function normalizedToFernPatch(norm) {
  * Converts a Fern task + checklist into a TickTick Open API v1 create/update payload.
  * When `existingTtId` is provided (update), cleared fields are sent explicitly as
  * null/empty so TickTick actually clears them instead of keeping stale values.
+ * When `existingTtItems` is provided, matching checklist items preserve their TickTick `id`.
  */
-export function fernTaskToTtPayload(fernTask, checklistItems, ttProjectId, existingTtId = null, ttParentId = null) {
+export function fernTaskToTtPayload(
+  fernTask,
+  checklistItems,
+  ttProjectId,
+  existingTtId = null,
+  ttParentId = null,
+  existingTtItems = null
+) {
   const norm = normalizeFernTask(fernTask, checklistItems);
   const isUpdate = Boolean(existingTtId);
+  const isChecklist = norm.checklist.length > 0;
   const allDay = norm.dueTime == null && norm.endTime == null;
   const payload = {
     title: norm.title || "Untitled",
-    content: norm.notes || "",
+    kind: isChecklist ? "CHECKLIST" : "TEXT",
+    content: isChecklist ? "" : norm.notes || "",
     priority: fernPriorityToTt(norm.priority),
     isAllDay: allDay,
   };
+  if (isChecklist) {
+    payload.desc = norm.notes || "";
+  } else if (isUpdate) {
+    payload.desc = "";
+  }
   if (isUpdate) {
     payload.id = existingTtId;
-    payload.desc = norm.checklist.length > 0 ? norm.notes || "" : "";
-  } else if (norm.checklist.length > 0 && norm.notes) {
-    payload.desc = norm.notes;
   }
   if (ttProjectId) {
     payload.projectId = ttProjectId;
@@ -722,6 +784,9 @@ export function fernTaskToTtPayload(fernTask, checklistItems, ttProjectId, exist
       } else {
         payload.dueDate = formatTickTickDate(norm.endDate, norm.endTime || norm.dueTime);
       }
+    } else if (!allDay && norm.dueTime && norm.endTime && norm.endTime > norm.dueTime) {
+      payload.startDate = formatTickTickDate(norm.dueDate, norm.dueTime);
+      payload.dueDate = formatTickTickDate(norm.dueDate, norm.endTime);
     } else {
       payload.dueDate = formatTickTickDate(norm.dueDate, norm.dueTime);
       payload.startDate = payload.dueDate;
@@ -741,7 +806,7 @@ export function fernTaskToTtPayload(fernTask, checklistItems, ttProjectId, exist
   } else if (isUpdate) {
     payload.tags = [];
   }
-  if (norm.reminders.length > 0) {
+  if (norm.dueDate && norm.reminders.length > 0) {
     payload.reminders = norm.reminders
       .map((m) => minutesToTtReminder(m, allDay))
       .filter(Boolean);
@@ -749,11 +814,32 @@ export function fernTaskToTtPayload(fernTask, checklistItems, ttProjectId, exist
     payload.reminders = [];
   }
   if (norm.checklist.length > 0) {
-    payload.items = norm.checklist.map((item, idx) => ({
-      title: item.title,
-      status: item.completed ? 1 : 0,
-      sortOrder: idx * 1000,
-    }));
+    const existingIdBuckets = new Map();
+    if (Array.isArray(existingTtItems)) {
+      for (const ex of existingTtItems) {
+        if (!ex || typeof ex !== "object" || !ex.id) continue;
+        const key = String(ex.title || "").trim().toLowerCase();
+        if (!key) continue;
+        let bucket = existingIdBuckets.get(key);
+        if (!bucket) {
+          bucket = [];
+          existingIdBuckets.set(key, bucket);
+        }
+        bucket.push(String(ex.id));
+      }
+    }
+    payload.items = norm.checklist.map((item, idx) => {
+      const entry = {
+        title: item.title,
+        status: item.completed ? 1 : 0,
+        sortOrder: idx * 1000,
+      };
+      const bucket = existingIdBuckets.get(item.title.toLowerCase());
+      if (bucket && bucket.length > 0) {
+        entry.id = bucket.shift();
+      }
+      return entry;
+    });
   } else if (isUpdate) {
     payload.items = [];
   }

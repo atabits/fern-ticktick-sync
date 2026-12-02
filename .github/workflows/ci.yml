@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run test suite
+        run: npm test
+      - name: Pack plugin archive
+        run: npm run pack
+      - name: Verify archive structure
+        run: |
+          python3 - <<'PY'
+          import zipfile, json
+          with zipfile.ZipFile("dist/plugin.zip", "r") as zf:
+              names = zf.namelist()
+              assert "manifest.json" in names
+              assert "index.js" in names
+              assert all("\\" not in n for n in names), f"Backslash in zip entry: {names}"
+              manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+              assert manifest["id"] == "com.fern.ticktick-sync"
+              print("Verified archive entries:", names)
+          PY

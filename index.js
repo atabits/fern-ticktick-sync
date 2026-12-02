@@ -14,6 +14,8 @@ const VIEW_ID = "sync";
 const TIMER_ID = "ticktick-auto-sync";
 const DIRTY_PUSH_TIMER_ID = "ticktick-dirty-push";
 const DIRTY_PUSH_DELAY_MS = 10_000;
+const MIN_TIMER_MS = 10_000;
+const MAX_DIRTY_RESCHEDULE_MS = 600_000;
 const DEVELOPER_PORTAL_URL = "https://developer.ticktick.com/manage";
 const OAUTH_TIMEOUT_SEC = 120;
 
@@ -37,13 +39,20 @@ let authInProgress = false;
 let authAttemptId = 0;
 let authError = null;
 let viewMounted = false;
+let syncProgress = null; // { percent: number, phase: string } | null
 
-function isRu() {
-  return String(fern.system.locale() || "").toLowerCase().startsWith("ru");
+function localeKind() {
+  const loc = String(fern.system.locale() || "").toLowerCase();
+  if (loc.startsWith("ru")) return "ru";
+  if (loc.startsWith("zh")) return "zh";
+  return "en";
 }
 
-function t(ru, en) {
-  return isRu() ? ru : en;
+function t(ru, en, zh = en) {
+  const kind = localeKind();
+  if (kind === "ru") return ru;
+  if (kind === "zh") return zh;
+  return en;
 }
 
 function getOAuthSetup() {
@@ -71,6 +80,7 @@ function getOAuthSetup() {
 }
 
 function refreshView() {
+  if (!viewMounted) return;
   fern.views.refresh(VIEW_ID);
 }
 
@@ -83,7 +93,8 @@ const api = createTickTickClient(fern, {
       message ||
       t(
         "Сессия TickTick истекла — войдите заново.",
-        "TickTick session expired — please sign in again."
+        "TickTick session expired — please sign in again.",
+        "TickTick 会话已过期，请重新登录。"
       );
     refreshView();
   },
@@ -95,9 +106,9 @@ function isConnected() {
 }
 
 function formatTime(ms) {
-  if (!ms) return t("ещё не запускалась", "not synced yet");
+  if (!ms) return t("ещё не запускалась", "not synced yet", "尚未同步");
   const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) return t("ещё не запускалась", "not synced yet");
+  if (Number.isNaN(d.getTime())) return t("ещё не запускалась", "not synced yet", "尚未同步");
   const p = (n) => (n < 10 ? "0" + n : String(n));
   const hhmm = `${p(d.getHours())}:${p(d.getMinutes())}`;
   const now = new Date();
@@ -108,9 +119,37 @@ function formatTime(ms) {
   ) {
     return hhmm;
   }
-  return isRu()
-    ? `${p(d.getDate())}.${p(d.getMonth() + 1)} ${hhmm}`
-    : `${p(d.getMonth() + 1)}/${p(d.getDate())} ${hhmm}`;
+  const loc = localeKind();
+  if (loc === "ru") return `${p(d.getDate())}.${p(d.getMonth() + 1)} ${hhmm}`;
+  if (loc === "zh") return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+  return `${p(d.getMonth() + 1)}/${p(d.getDate())} ${hhmm}`;
+}
+
+function formatAutoSyncLabel() {
+  const mins = Number(fern.settings.get("sync_interval_min") ?? 5);
+  if (!Number.isFinite(mins) || mins <= 0) {
+    return t("вручную", "manual only", "仅手动");
+  }
+  return t(`авто каждые ${mins} мин`, `auto every ${mins}m`, `每 ${mins} 分钟自动同步`);
+}
+
+function formatProgressPhase(phase) {
+  switch (phase) {
+    case "projects":
+      return t("Загрузка списков TickTick…", "Loading TickTick lists…", "正在加载 TickTick 列表…");
+    case "fetch":
+      return t("Загрузка задач TickTick…", "Fetching TickTick tasks…", "正在拉取 TickTick 任务…");
+    case "snapshot":
+      return t("Сравнение с задачами Fern…", "Comparing with Fern tasks…", "正在比对 Fern 任务…");
+    case "reconcile":
+      return t("Сверка изменений…", "Reconciling changes…", "正在同步变更…");
+    case "pull":
+      return t("Импорт новых задач…", "Importing new tasks…", "正在导入新任务…");
+    case "push":
+      return t("Отправка задач в TickTick…", "Pushing tasks to TickTick…", "正在推送任务到 TickTick…");
+    default:
+      return t("Синхронизация…", "Syncing…", "正在同步…");
+  }
 }
 
 function openTickTickPortalWithCopy() {
@@ -119,10 +158,23 @@ function openTickTickPortalWithCopy() {
   fern.ui.toast(
     t(
       `Адрес ${REDIRECT_URI} уже в буфере — вставьте его в OAuth redirect URL`,
-      `Copied ${REDIRECT_URI} — paste it into OAuth redirect URL`
+      `Copied ${REDIRECT_URI} — paste it into OAuth redirect URL`,
+      `已复制 ${REDIRECT_URI} — 请粘贴到 OAuth 回调地址 (Redirect URL)`
     ),
     "success"
   );
+}
+
+function cancelOAuthLogin() {
+  if (!authInProgress) return;
+  authAttemptId += 1;
+  authInProgress = false;
+  authError = null;
+  fern.ui.toast(
+    t("Вход в TickTick отменён.", "TickTick sign-in cancelled.", "已取消 TickTick 登录。"),
+    "info"
+  );
+  refreshView();
 }
 
 async function startOAuthLogin() {
@@ -142,7 +194,8 @@ async function startOAuthLogin() {
     fern.ui.toast(
       t(
         "Открываю TickTick в браузере — нажмите «Разрешить»…",
-        "Opening TickTick in your browser — click Allow…"
+        "Opening TickTick in your browser — click Allow…",
+        "正在浏览器中打开 TickTick，请点击「允许」…"
       ),
       "info"
     );
@@ -163,7 +216,7 @@ async function startOAuthLogin() {
     if (myAttempt !== authAttemptId) return;
     if (res && res.ok) {
       api.resetRateLimit();
-      fern.ui.toast(t("TickTick подключён!", "Connected to TickTick!"), "success");
+      fern.ui.toast(t("TickTick подключён!", "Connected to TickTick!", "已连接到 TickTick！"), "success");
       configureAutoSyncTimer();
       refreshView();
       await runSync(true);
@@ -172,7 +225,8 @@ async function startOAuthLogin() {
         (res && res.error) ||
         t(
           "Авторизация в TickTick не завершилась. Попробуйте ещё раз.",
-          "TickTick authorization did not complete. Please try again."
+          "TickTick authorization did not complete. Please try again.",
+          "TickTick 授权未完成，请重试。"
         );
       fern.ui.toast(authError, "error");
     }
@@ -191,16 +245,21 @@ async function startOAuthLogin() {
 async function disconnectAccount() {
   if (engine.isSyncing()) {
     fern.ui.toast(
-      t("Дождитесь завершения текущей синхронизации.", "Wait for the current sync to finish first."),
+      t(
+        "Дождитесь завершения текущей синхронизации.",
+        "Wait for the current sync to finish first.",
+        "请等待当前同步完成。"
+      ),
       "warning"
     );
     return;
   }
   const confirmed = await fern.ui.confirm(
-    t("Отключить TickTick?", "Disconnect TickTick?"),
+    t("Отключить TickTick?", "Disconnect TickTick?", "断开 TickTick 连接？"),
     t(
       "Ваши задачи в Fern и TickTick останутся на месте.",
-      "Your tasks in Fern and TickTick will stay untouched."
+      "Your tasks in Fern and TickTick will stay untouched.",
+      "您在 Fern 和 TickTick 中的任务都会保留。"
     )
   );
   if (!confirmed || engine.isSyncing()) return;
@@ -209,7 +268,7 @@ async function disconnectAccount() {
   fern.timers.clearInterval(DIRTY_PUSH_TIMER_ID);
   api.resetRateLimit();
   authError = null;
-  fern.ui.toast(t("TickTick отключён.", "Disconnected from TickTick."), "info");
+  fern.ui.toast(t("TickTick отключён.", "Disconnected from TickTick.", "已断开 TickTick。"), "info");
   refreshView();
 }
 
@@ -225,20 +284,26 @@ function showSyncToast(stats) {
     fern.ui.toast(
       t(
         `Синхронизация завершилась с ошибками (${stats.errors})`,
-        `Sync completed with ${stats.errors} error(s)`
+        `Sync completed with ${stats.errors} error(s)`,
+        `同步完成，但有 ${stats.errors} 个错误`
       ),
       "warning"
     );
     return;
   }
   if (parts.length === 0) {
-    fern.ui.toast(t("Всё уже синхронизировано", "Everything is up to date"), "success");
+    fern.ui.toast(
+      t("Всё уже синхронизировано", "Everything is up to date", "已是最新状态"),
+      "success"
+    );
     return;
   }
   const errSuffix =
-    stats.errors > 0 ? t(` (ошибок: ${stats.errors})`, ` (${stats.errors} err)`) : "";
+    stats.errors > 0
+      ? t(` (ошибок: ${stats.errors})`, ` (${stats.errors} err)`, ` (${stats.errors} 个错误)`)
+      : "";
   fern.ui.toast(
-    `${t("Синхронизировано", "Synced")}: ${parts.join(" ")}${errSuffix}`,
+    `${t("Синхронизировано", "Synced", "已同步")}: ${parts.join(" ")}${errSuffix}`,
     stats.errors > 0 ? "warning" : "success"
   );
 }
@@ -246,22 +311,45 @@ function showSyncToast(stats) {
 async function runSync(showToast = true, opts = {}) {
   if (!isConnected()) {
     if (showToast) {
-      fern.ui.toast(t("Сначала войдите в TickTick.", "Please sign in to TickTick first."), "warning");
+      fern.ui.toast(
+        t("Сначала войдите в TickTick.", "Please sign in to TickTick first.", "请先登录 TickTick。"),
+        "warning"
+      );
     }
     return { ok: false, error: "not_connected" };
   }
+  syncProgress = { percent: 5, phase: "projects" };
   refreshView();
-  const res = await engine.syncNow(opts);
+  let res;
+  try {
+    res = await engine.syncNow({
+      ...opts,
+      onProgress(progress) {
+        syncProgress = progress;
+        refreshView();
+      },
+    });
+  } finally {
+    syncProgress = null;
+  }
   if (res.skipped) {
     if (showToast) {
-      fern.ui.toast(t("Синхронизация уже идёт…", "Sync is already running…"), "info");
+      fern.ui.toast(
+        t("Синхронизация уже идёт…", "Sync is already running…", "同步正在进行中…"),
+        "info"
+      );
     }
+    refreshView();
     return res;
   }
   if (res.ok && showToast) {
     showSyncToast(res.stats);
   } else if (!res.ok && showToast) {
-    fern.ui.toast(res.error || t("Ошибка синхронизации", "Sync failed"), "error");
+    fern.ui.toast(res.error || t("Ошибка синхронизации", "Sync failed", "同步失败"), "error");
+  }
+  // If local edits arrived while syncing, reschedule a debounced push automatically.
+  if (res.ok && Object.keys(engine.loadDirtyQueue()).length > 0) {
+    scheduleDebouncedDirtyPush(DIRTY_PUSH_DELAY_MS);
   }
   refreshView();
   return res;
@@ -278,7 +366,7 @@ function configureAutoSyncTimer() {
     fern.timers.clearInterval(DIRTY_PUSH_TIMER_ID);
     return;
   }
-  const intervalMs = Math.max(10_000, Math.round(mins * 60 * 1000));
+  const intervalMs = Math.max(MIN_TIMER_MS, Math.round(mins * 60 * 1000));
   fern.timers.setInterval(TIMER_ID, intervalMs, async () => {
     if (!isConnected() || engine.isSyncing()) return;
     if (api.getRateLimitedUntil() > Date.now()) return;
@@ -286,17 +374,31 @@ function configureAutoSyncTimer() {
   });
 }
 
-function scheduleDebouncedDirtyPush() {
+function scheduleDebouncedDirtyPush(delayMs = DIRTY_PUSH_DELAY_MS) {
   if (!isConnected()) return;
   const mins = Number(fern.settings.get("sync_interval_min") ?? 5);
   if (!Number.isFinite(mins) || mins <= 0) return;
   const direction = String(fern.settings.get("sync_direction") || "two_way");
   if (direction === "pull_only") return;
+
+  const clampedDelay = Math.min(
+    MAX_DIRTY_RESCHEDULE_MS,
+    Math.max(MIN_TIMER_MS, Math.round(Number(delayMs) || DIRTY_PUSH_DELAY_MS))
+  );
   // Reset one-shot timer on each local change so rapid edits coalesce into one sync.
-  fern.timers.setInterval(DIRTY_PUSH_TIMER_ID, DIRTY_PUSH_DELAY_MS, async () => {
+  fern.timers.setInterval(DIRTY_PUSH_TIMER_ID, clampedDelay, async () => {
     fern.timers.clearInterval(DIRTY_PUSH_TIMER_ID);
-    if (!isConnected() || engine.isSyncing()) return;
-    if (api.getRateLimitedUntil() > Date.now()) return;
+    if (!isConnected()) return;
+    if (engine.isSyncing()) {
+      scheduleDebouncedDirtyPush(DIRTY_PUSH_DELAY_MS);
+      return;
+    }
+    const cooldownLeft = api.getRateLimitedUntil() - Date.now();
+    if (cooldownLeft > 0) {
+      scheduleDebouncedDirtyPush(Math.max(DIRTY_PUSH_DELAY_MS, cooldownLeft + 1000));
+      return;
+    }
+    if (Object.keys(engine.loadDirtyQueue()).length === 0) return;
     await runSync(false);
   });
 }
@@ -309,20 +411,20 @@ function renderOnboardingView() {
     return ui.vstack({ gap: 16, padding: 24 }, [
       ui.hstack({ justify: "between", align: "center" }, [
         ui.vstack({ gap: 4 }, [
-          ui.hstack({ gap: 8, align: "center" }, [
-            ui.heading("TickTick", 1),
-            ui.badge({ label: "Beta", color: "#f59e0b" }),
-          ]),
+          ui.heading("TickTick", 1),
           ui.text({
             text: t(
               "Двусторонняя синхронизация списков и задач между Fern и TickTick.",
-              "Two-way sync of lists and tasks between Fern and TickTick."
+              "Two-way sync of lists and tasks between Fern and TickTick.",
+              "在 Fern 与 TickTick 之间双向同步列表和任务。"
             ),
             muted: true,
           }),
         ]),
         ui.badge({
-          label: authInProgress ? t("Вход…", "Signing in…") : t("Готово ко входу", "Ready to sign in"),
+          label: authInProgress
+            ? t("Вход…", "Signing in…", "登录中…")
+            : t("Готово ко входу", "Ready to sign in", "准备登录"),
           color: authInProgress ? "#f59e0b" : "#22c55e",
         }),
       ]),
@@ -332,7 +434,8 @@ function renderOnboardingView() {
           ui.text({
             text: t(
               "Нажмите кнопку ниже — откроется окно TickTick для подтверждения доступа. Существующие задачи объединятся без дублей.",
-              "Click below to authorize in TickTick. Existing tasks will be linked automatically without duplicates."
+              "Click below to authorize in TickTick. Existing tasks will be linked automatically without duplicates.",
+              "点击下方按钮前往 TickTick 授权。现有任务将自动关联，不会产生重复。"
             ),
             muted: true,
           }),
@@ -341,21 +444,28 @@ function renderOnboardingView() {
             ui.button({
               // Note: Fern host appends "…" automatically when loading === true.
               label: authInProgress
-                ? t("Жду подтверждения в браузере", "Waiting for browser")
-                : t("Войти через TickTick", "Sign In with TickTick"),
+                ? t("Жду подтверждения в браузере", "Waiting for browser", "等待浏览器确认")
+                : t("Войти через TickTick", "Sign In with TickTick", "使用 TickTick 登录"),
               variant: "primary",
               disabled: authInProgress,
               loading: authInProgress,
               onClick: () => startOAuthLogin(),
             }),
+            authInProgress
+              ? ui.button({
+                  label: t("Отменить", "Cancel", "取消"),
+                  variant: "secondary",
+                  onClick: () => cancelOAuthLogin(),
+                })
+              : ui.spacer(0),
             setup.mode === "personal"
               ? ui.button({
-                  label: t("Скопировать Redirect URL", "Copy Redirect URL"),
+                  label: t("Скопировать Redirect URL", "Copy Redirect URL", "复制回调地址"),
                   variant: "ghost",
                   onClick: () => {
                     fern.system.clipboardWrite(REDIRECT_URI);
                     fern.ui.toast(
-                      t(`Скопировано: ${REDIRECT_URI}`, `Copied: ${REDIRECT_URI}`),
+                      t(`Скопировано: ${REDIRECT_URI}`, `Copied: ${REDIRECT_URI}`, `已复制：${REDIRECT_URI}`),
                       "success"
                     );
                   },
@@ -363,7 +473,7 @@ function renderOnboardingView() {
               : ui.spacer(0),
             setup.mode === "personal"
               ? ui.button({
-                  label: t("Изменить ключи", "Edit Keys"),
+                  label: t("Изменить ключи", "Edit Keys", "修改密钥"),
                   variant: "ghost",
                   disabled: authInProgress,
                   onClick: () => fern.ui.openSettings(),
@@ -376,25 +486,29 @@ function renderOnboardingView() {
   }
 
   // Case B: One-time 2-step personal key setup (zero jargon, 1-click helpers)
-  const missingHint = !setup.clientId && !setup.hasSecret
-    ? t("Осталось вставить Client ID и Client Secret", "Paste Client ID and Client Secret")
-    : !setup.clientId
-      ? t("Осталось вставить Client ID", "Paste Client ID")
-      : t(
-          "Осталось вставить Client Secret и нажать «Сохранить»",
-          "Paste Client Secret and click Save"
-        );
+  const missingHint =
+    !setup.clientId && !setup.hasSecret
+      ? t(
+          "Осталось вставить Client ID и Client Secret",
+          "Paste Client ID and Client Secret",
+          "请粘贴 Client ID 和 Client Secret"
+        )
+      : !setup.clientId
+        ? t("Осталось вставить Client ID", "Paste Client ID", "请粘贴 Client ID")
+        : t(
+            "Осталось вставить Client Secret и нажать «Сохранить»",
+            "Paste Client Secret and click Save",
+            "请粘贴 Client Secret 并点击保存"
+          );
 
   return ui.vstack({ gap: 16, padding: 24 }, [
     ui.vstack({ gap: 4 }, [
-      ui.hstack({ gap: 8, align: "center" }, [
-        ui.heading(t("Подключение TickTick", "Connect TickTick"), 1),
-        ui.badge({ label: "Beta", color: "#f59e0b" }),
-      ]),
+      ui.heading(t("Подключение TickTick", "Connect TickTick", "连接 TickTick"), 1),
       ui.text({
         text: t(
           "Синхронизирует ваши списки и задачи с мобильным TickTick в обе стороны.",
-          "Keeps your lists and tasks in sync with TickTick across desktop and mobile."
+          "Keeps your lists and tasks in sync with TickTick across desktop and mobile.",
+          "在桌面端和移动端与 TickTick 双向同步您的列表和任务。"
         ),
         muted: true,
       }),
@@ -402,7 +516,7 @@ function renderOnboardingView() {
 
     ui.card(
       {
-        title: t("Настройка за 2 шага (один раз)", "Quick 2-Step Setup (One Time)"),
+        title: t("Настройка за 2 шага (один раз)", "Quick 2-Step Setup (One Time)", "两步快速设置（仅需一次）"),
         subtitle: missingHint,
       },
       [
@@ -411,12 +525,17 @@ function renderOnboardingView() {
             ui.text({
               text: t(
                 "Шаг 1. Создайте бесплатное приложение в TickTick — нужный Redirect URL мы скопируем в буфер автоматически.",
-                "Step 1. Create a free app in TickTick — we automatically copy the Redirect URL to your clipboard."
+                "Step 1. Create a free app in TickTick — we automatically copy the Redirect URL to your clipboard.",
+                "第 1 步：在 TickTick 开发者平台创建免费应用，回调地址会自动复制到剪贴板。"
               ),
             }),
             ui.hstack({ gap: 8 }, [
               ui.button({
-                label: t("1. Открыть TickTick (адрес скопируется сам)", "1. Open TickTick (Auto-Copy URL)"),
+                label: t(
+                  "1. Открыть TickTick (адрес скопируется сам)",
+                  "1. Open TickTick (Auto-Copy URL)",
+                  "1. 打开 TickTick（自动复制地址）"
+                ),
                 variant: "secondary",
                 onClick: () => openTickTickPortalWithCopy(),
               }),
@@ -429,12 +548,17 @@ function renderOnboardingView() {
             ui.text({
               text: t(
                 "Шаг 2. Скопируйте Client ID и Client Secret и вставьте их в настройки плагина.",
-                "Step 2. Copy the generated Client ID and Client Secret into plugin settings."
+                "Step 2. Copy the generated Client ID and Client Secret into plugin settings.",
+                "第 2 步：将生成的 Client ID 和 Client Secret 粘贴到插件设置中。"
               ),
             }),
             ui.hstack({ gap: 8 }, [
               ui.button({
-                label: t("2. Вставить Client ID и Client Secret", "2. Enter Client ID & Secret"),
+                label: t(
+                  "2. Вставить Client ID и Client Secret",
+                  "2. Enter Client ID & Secret",
+                  "2. 填写 Client ID 和 Secret"
+                ),
                 variant: "primary",
                 onClick: () => fern.ui.openSettings(),
               }),
@@ -453,7 +577,7 @@ function renderListsTab(state, busy) {
       key: "proj-inbox",
       checked: state.inboxEnabled !== false,
       disabled: busy,
-      label: t("Входящие (Inbox)", "Inbox"),
+      label: t("Входящие (Inbox)", "Inbox", "收集箱 (Inbox)"),
       onChange: (checked) => {
         engine.toggleProjectEnabled(INBOX_KEY, checked);
         refreshView();
@@ -493,14 +617,22 @@ function renderListsTab(state, busy) {
         key: `local-list-${lst.id}`,
         checked: false,
         disabled: busy,
-        label: `${lst.name} (${t("только в Fern — создать в TickTick", "Fern only — create in TickTick")})`,
+        label: `${lst.name} (${t(
+          "только в Fern — создать в TickTick",
+          "Fern only — create in TickTick",
+          "仅在 Fern — 创建到 TickTick"
+        )})`,
         onChange: async (checked) => {
           if (!checked || engine.isSyncing()) return;
           try {
             const res = await engine.enableLocalList(lst.id);
             if (res && res.ok) {
               fern.ui.toast(
-                t(`Список «${lst.name}» подключён к TickTick`, `List "${lst.name}" linked to TickTick`),
+                t(
+                  `Список «${lst.name}» подключён к TickTick`,
+                  `List "${lst.name}" linked to TickTick`,
+                  `列表「${lst.name}」已关联到 TickTick`
+                ),
                 "success"
               );
               refreshView();
@@ -520,16 +652,18 @@ function renderListsTab(state, busy) {
   const emptyListHint = state.lastSyncAt
     ? t(
         "Синхронизируются Входящие (в TickTick нет дополнительных списков).",
-        "Syncing Inbox (no additional lists in TickTick)."
+        "Syncing Inbox (no additional lists in TickTick).",
+        "正在同步收集箱（TickTick 中没有其他列表）。"
       )
     : t(
         "Нажмите «Синхронизировать», чтобы подгрузить ваши списки из TickTick.",
-        "Click Sync Now to load your TickTick lists."
+        "Click Sync Now to load your TickTick lists.",
+        "点击「立即同步」以加载您的 TickTick 列表。"
       );
 
   return ui.card(
     {
-      title: t("Какие списки синхронизировать", "Synced Lists"),
+      title: t("Какие списки синхронизировать", "Synced Lists", "同步列表"),
     },
     [
       projects.length === 0 && localOnlyLists.length === 0
@@ -550,23 +684,24 @@ function renderLogTab() {
   const logs = engine.loadLogs();
   if (logs.length === 0) {
     return ui.emptyState({
-      title: t("Событий пока нет", "No activity yet"),
+      title: t("Событий пока нет", "No activity yet", "暂无同步记录"),
       subtitle: t(
         "После синхронизации здесь появятся все изменения задач.",
-        "Synced tasks and updates will appear here."
+        "Synced tasks and updates will appear here.",
+        "同步后的任务变更将显示在此处。"
       ),
     });
   }
 
   return ui.card(
     {
-      title: t(`История (${logs.length})`, `Activity (${logs.length})`),
+      title: t(`История (${logs.length})`, `Activity (${logs.length})`, `活动记录 (${logs.length})`),
     },
     [
       ui.vstack({ gap: 8 }, [
         ui.hstack({ gap: 8, justify: "end" }, [
           ui.button({
-            label: t("Скопировать", "Copy"),
+            label: t("Скопировать", "Copy", "复制"),
             variant: "ghost",
             size: "sm",
             onClick: () => {
@@ -574,11 +709,11 @@ function renderLogTab() {
                 .map((l) => `[${formatTime(l.at)}] [${l.level}] ${l.text}`)
                 .join("\n");
               fern.system.clipboardWrite(text);
-              fern.ui.toast(t("Журнал скопирован", "Log copied"), "success");
+              fern.ui.toast(t("Журнал скопирован", "Log copied", "已复制日志"), "success");
             },
           }),
           ui.button({
-            label: t("Очистить", "Clear"),
+            label: t("Очистить", "Clear", "清空"),
             variant: "ghost",
             size: "sm",
             onClick: () => {
@@ -606,39 +741,48 @@ function renderLogTab() {
 function renderAdvancedTab(busy) {
   return ui.card(
     {
-      title: t("Управление подключением", "Connection & Maintenance"),
+      title: t("Управление подключением", "Connection & Maintenance", "连接与维护"),
       subtitle: t(
         "Если синхронизируете Fern между несколькими ПК, включайте TickTick Sync только на одном основном устройстве.",
-        "If syncing Fern across multiple PCs, keep TickTick Sync enabled on one primary PC only."
+        "If syncing Fern across multiple PCs, keep TickTick Sync enabled on one primary PC only.",
+        "如果在多台电脑间同步 Fern，请仅在一台主力设备上启用 TickTick 同步。"
       ),
     },
     [
       ui.hstack({ gap: 8, wrap: true }, [
         ui.button({
-          label: t("Настройки плагина", "Plugin Settings"),
+          label: t("Настройки плагина", "Plugin Settings", "插件设置"),
           variant: "secondary",
           size: "sm",
           onClick: () => fern.ui.openSettings(),
         }),
         ui.button({
-          label: t("Только забрать из TickTick", "Pull Only Now"),
+          label: t("Только забрать из TickTick", "Pull Only Now", "仅从 TickTick 拉取"),
           variant: "secondary",
           size: "sm",
           disabled: busy,
           onClick: () => runSync(true, { direction: "pull_only" }),
         }),
         ui.button({
-          label: t("Сбросить связи", "Reset Mapping"),
+          label: t("Только отправить в TickTick", "Push Only Now", "仅推送到 TickTick"),
+          variant: "secondary",
+          size: "sm",
+          disabled: busy,
+          onClick: () => runSync(true, { direction: "push_only" }),
+        }),
+        ui.button({
+          label: t("Сбросить связи", "Reset Mapping", "重置映射"),
           variant: "secondary",
           size: "sm",
           disabled: busy,
           onClick: async () => {
             if (engine.isSyncing()) return;
             const ok = await fern.ui.confirm(
-              t("Сбросить связи задач?", "Reset sync mapping?"),
+              t("Сбросить связи задач?", "Reset sync mapping?", "重置任务映射？"),
               t(
                 "Задачи не удалятся; при следующем синке они свяжутся заново.",
-                "Tasks will not be deleted; the next sync will re-link them."
+                "Tasks will not be deleted; the next sync will re-link them.",
+                "任务不会被删除，下次同步时将重新关联。"
               )
             );
             if (ok && !engine.isSyncing()) {
@@ -648,7 +792,7 @@ function renderAdvancedTab(busy) {
           },
         }),
         ui.button({
-          label: t("Отключить TickTick", "Disconnect"),
+          label: t("Отключить TickTick", "Disconnect", "断开连接"),
           variant: "destructive",
           size: "sm",
           disabled: busy,
@@ -665,54 +809,80 @@ function renderConnectedView() {
   const linkedCount = Object.keys(state.tasks || {}).length;
   const summary = state.lastSyncSummary || { pulled: 0, pushed: 0 };
   const busy = engine.isSyncing();
+  const rateLimitMs = api.getRateLimitedUntil() - Date.now();
+  const rateLimitSec = rateLimitMs > 0 ? Math.max(1, Math.ceil(rateLimitMs / 1000)) : 0;
 
   return ui.vstack({ gap: 14, padding: 24 }, [
     ui.hstack({ justify: "between", align: "center", wrap: true }, [
       ui.vstack({ gap: 2 }, [
-        ui.hstack({ gap: 8, align: "center" }, [
-          ui.heading("TickTick", 1),
-          ui.badge({ label: "Beta", color: "#f59e0b" }),
-        ]),
+        ui.heading("TickTick", 1),
         ui.text({
-          text: `${t("Последний синк", "Last sync")}: ${formatTime(state.lastSyncAt)}`,
+          text: `${t("Последний синк", "Last sync", "上次同步")}: ${formatTime(state.lastSyncAt)} · ${formatAutoSyncLabel()}`,
           muted: true,
           size: "sm",
         }),
       ]),
       ui.hstack({ gap: 8, align: "center" }, [
         ui.badge({
-          label: busy ? t("Синхронизация…", "Syncing…") : t("Подключено", "Connected"),
-          color: busy ? "#f59e0b" : "#22c55e",
+          label: busy
+            ? t("Синхронизация…", "Syncing…", "同步中…")
+            : rateLimitSec > 0
+              ? t(`Пауза ${rateLimitSec}с`, `Cooldown ${rateLimitSec}s`, `冷却 ${rateLimitSec}秒`)
+              : t("Подключено", "Connected", "已连接"),
+          color: busy || rateLimitSec > 0 ? "#f59e0b" : "#22c55e",
         }),
         ui.button({
           // Note: Fern host appends "…" automatically when loading === true.
-          label: busy ? t("Синхронизация", "Syncing") : t("Синхронизировать", "Sync Now"),
+          label: busy
+            ? t("Синхронизация", "Syncing", "同步中")
+            : t("Синхронизировать", "Sync Now", "立即同步"),
           variant: "primary",
-          disabled: busy,
+          disabled: busy || rateLimitSec > 0,
           loading: busy,
           onClick: () => runSync(true),
         }),
       ]),
     ]),
 
+    busy && syncProgress
+      ? ui.progress({
+          value: Math.max(0.05, Math.min(1, Number(syncProgress.percent || 0) / 100)),
+          label: formatProgressPhase(syncProgress.phase),
+        })
+      : ui.spacer(0),
+
+    rateLimitSec > 0
+      ? ui.card({}, [
+          ui.text({
+            text: t(
+              `TickTick временно ограничил запросы (HTTP 429). Повтор станет доступен через ~${rateLimitSec} сек.`,
+              `TickTick rate limit active (HTTP 429). Sync will resume in ~${rateLimitSec}s.`,
+              `TickTick 请求频率受限 (HTTP 429)，约 ${rateLimitSec} 秒后恢复同步。`
+            ),
+            color: "#f59e0b",
+            size: "sm",
+          }),
+        ])
+      : ui.spacer(0),
+
     state.lastError
       ? ui.card({}, [ui.text({ text: state.lastError, color: "#ef4444", size: "sm" })])
       : ui.spacer(0),
 
     ui.grid({ cols: 4, gap: 8 }, [
-      ui.card({}, [ui.keyValue({ label: t("Связано", "Linked"), value: String(linkedCount) })]),
-      ui.card({}, [ui.keyValue({ label: t("Получено ↓", "Pulled ↓"), value: String(summary.pulled || 0) })]),
-      ui.card({}, [ui.keyValue({ label: t("Отправлено ↑", "Pushed ↑"), value: String(summary.pushed || 0) })]),
-      ui.card({}, [ui.keyValue({ label: t("В очереди", "Queued"), value: String(dirtyCount) })]),
+      ui.card({}, [ui.keyValue({ label: t("Связано", "Linked", "已关联"), value: String(linkedCount) })]),
+      ui.card({}, [ui.keyValue({ label: t("Получено ↓", "Pulled ↓", "已拉取 ↓"), value: String(summary.pulled || 0) })]),
+      ui.card({}, [ui.keyValue({ label: t("Отправлено ↑", "Pushed ↑", "已推送 ↑"), value: String(summary.pushed || 0) })]),
+      ui.card({}, [ui.keyValue({ label: t("В очереди", "Queued", "待同步"), value: String(dirtyCount) })]),
     ]),
 
     ui.segmentedTabs({
       key: "tt-tabs",
       value: activeTab,
       options: [
-        { label: t("Списки", "Lists"), value: "lists" },
-        { label: t("История", "Activity"), value: "log" },
-        { label: t("Дополнительно", "More"), value: "advanced" },
+        { label: t("Списки", "Lists", "列表"), value: "lists" },
+        { label: t("История", "Activity", "记录"), value: "log" },
+        { label: t("Дополнительно", "More", "更多"), value: "advanced" },
       ],
       onChange: (val) => {
         activeTab = val;
@@ -731,9 +901,9 @@ function renderConnectedView() {
 function handleLocalTaskEvent(ev) {
   if (!isConnected()) return;
   if (ev.originPlugin === "com.fern.ticktick-sync") return;
-  engine.enqueueLocalEvent(ev.kind, ev.entityId, ev.entity);
-  scheduleDebouncedDirtyPush();
-  if (viewMounted) {
+  const enqueued = engine.enqueueLocalEvent(ev.kind, ev.entityId, ev.entity);
+  if (enqueued) {
+    scheduleDebouncedDirtyPush();
     refreshView();
   }
 }
@@ -741,6 +911,7 @@ function handleLocalTaskEvent(ev) {
 export function activate() {
   authInProgress = false;
   authAttemptId += 1;
+  syncProgress = null;
 
   fern.views.register(VIEW_ID, {
     mount() {
@@ -784,5 +955,6 @@ export function deactivate() {
   fern.timers.clearInterval(DIRTY_PUSH_TIMER_ID);
   authInProgress = false;
   authAttemptId += 1;
+  syncProgress = null;
   viewMounted = false;
 }

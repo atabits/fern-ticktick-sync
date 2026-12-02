@@ -23,6 +23,32 @@ import { createTickTickClient } from "../ticktick_api.js";
 import worker from "../oauth-worker/worker.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const MAX_JSON_NODES = 65_536;
+const MAX_SUBTASK_DEPTH = 4;
+
+function countJsonNodes(val, limit = MAX_JSON_NODES) {
+  let visited = 0;
+  function walk(v) {
+    visited += 1;
+    if (visited > limit) {
+      throw new Error(`JSON value exceeds maximum node budget (${limit})`);
+    }
+    if (v === null || typeof v !== "object") return;
+    if (Array.isArray(v)) {
+      for (const item of v) walk(item);
+      return;
+    }
+    for (const key of Object.keys(v)) {
+      visited += 1;
+      if (visited > limit) {
+        throw new Error(`JSON value exceeds maximum node budget (${limit})`);
+      }
+      if (v[key] !== undefined) walk(v[key]);
+    }
+  }
+  walk(val);
+  return visited;
+}
 
 function createMockHarness({
   settings = {},
@@ -32,16 +58,44 @@ function createMockHarness({
   remoteTasksByProject = {},
   inboxId = "inbox100",
   failBatchAtTitle = null,
+  simulateSetRepeatAutoDue = false,
+  enableBatchChecklists = false,
 }) {
   const kv = new Map();
   let idSeq = 1;
+  let checklistReadCount = 0;
+  let batchChecklistReadCount = 0;
 
   const lists = initialLists.map((l) => ({ archived: false, completedAt: null, ...l }));
   const tasks = new Map();
   const checklists = new Map();
+
+  function checklistSummary(id) {
+    const items = checklists.get(id) || [];
+    if (items.length === 0) return null;
+    const done = items.filter((c) => c && c.completed).length;
+    return { done, total: items.length };
+  }
+
+  function snapshotTask(t) {
+    return { ...t, checklist: checklistSummary(t.id) };
+  }
+
+  function subtaskDepth(id) {
+    let depth = 0;
+    let cur = tasks.get(id);
+    while (cur && cur.parentId) {
+      depth += 1;
+      cur = tasks.get(cur.parentId);
+      if (depth > 20) break;
+    }
+    return depth;
+  }
+
   for (const t of initialTasks) {
     tasks.set(t.id, {
       notes: "",
+      kind: "task",
       tags: [],
       reminders: [],
       priority: "none",
@@ -71,6 +125,7 @@ function createMockHarness({
     storage: {
       get: (k) => (kv.has(k) ? structuredClone(kv.get(k)) : null),
       set: (k, v) => {
+        countJsonNodes(v);
         kv.set(k, structuredClone(v));
         return true;
       },
@@ -104,19 +159,52 @@ function createMockHarness({
         lists.push(created);
         return { ...created };
       },
+      rename: (id, name) => {
+        const lst = lists.find((l) => l.id === id);
+        if (lst) lst.name = name;
+        return Boolean(lst);
+      },
     },
     tasks: {
-      list: () => Array.from(tasks.values()).map((t) => ({ ...t })),
-      get: (id) => (tasks.has(id) ? { ...tasks.get(id) } : null),
-      checklist: (id) => (checklists.get(id) || []).map((c) => ({ ...c })),
+      list: (filter = null) => {
+        let arr = Array.from(tasks.values());
+        if (filter && typeof filter === "object") {
+          if (filter.includeDeleted === false) {
+            arr = arr.filter((t) => !t.deletedAt);
+          }
+          if (typeof filter.completed === "boolean") {
+            arr = arr.filter((t) => Boolean(t.completed) === filter.completed);
+          }
+        }
+        return arr.map(snapshotTask);
+      },
+      get: (id) => (tasks.has(id) ? snapshotTask(tasks.get(id)) : null),
+      checklist: (id) => {
+        checklistReadCount += 1;
+        return (checklists.get(id) || []).map((c) => ({ ...c }));
+      },
+      ...(enableBatchChecklists
+        ? {
+            checklists: (ids) => {
+              batchChecklistReadCount += 1;
+              const out = {};
+              for (const id of ids) {
+                out[id] = (checklists.get(id) || []).map((c) => ({ ...c }));
+              }
+              return out;
+            },
+          }
+        : {}),
       create: (draft) => {
         if (failBatchAtTitle && draft.title === failBatchAtTitle) {
           throw new Error(`Simulated SQLite batch failure on "${draft.title}"`);
         }
+        while (tasks.has(`ft-${idSeq}`)) idSeq += 1;
         const id = `ft-${idSeq++}`;
         const now = Date.now();
         const task = {
           id,
+          kind: draft.kind || "task",
           title: draft.title,
           notes: draft.notes || "",
           listId: draft.listId ?? null,
@@ -137,21 +225,38 @@ function createMockHarness({
         };
         tasks.set(id, task);
         checklists.set(id, Array.isArray(draft.checklist) ? draft.checklist.map((c) => ({ ...c })) : []);
-        return { ...task };
+        return snapshotTask(task);
       },
       update: (id, patch) => {
         const cur = tasks.get(id);
         assert.ok(cur, `task ${id} not found`);
+        if ("parentId" in patch && patch.parentId) {
+          const parent = tasks.get(patch.parentId);
+          assert.ok(parent, `parent ${patch.parentId} not found`);
+          if (parent.kind === "note") {
+            throw new Error("notes cannot have subtasks");
+          }
+          if (subtaskDepth(parent.id) + 1 > MAX_SUBTASK_DEPTH) {
+            throw new Error(`maximum subtask depth (${MAX_SUBTASK_DEPTH}) exceeded`);
+          }
+        }
         const next = { ...cur, ...patch, modifiedAt: Date.now() };
+        if ("wontDo" in patch) {
+          next.wontDoAt = patch.wontDo ? Date.now() : null;
+          delete next.wontDo;
+        }
         if ("repeat" in patch) {
           next.repeat = patch.repeat ? normalizeRepeat(patch.repeat) : null;
+          if (simulateSetRepeatAutoDue && next.repeat && !next.dueDate) {
+            next.dueDate = "2026-11-23";
+          }
         }
         delete next.checklist;
         tasks.set(id, next);
         if (Array.isArray(patch.checklist)) {
           checklists.set(id, patch.checklist.map((c) => ({ ...c })));
         }
-        return { ...next };
+        return snapshotTask(next);
       },
       // Exact semantics of real Fern Store::complete_with_cascaded (crates/core/src/store.rs:1936-2019):
       // For recurring tasks with a dueDate, inserts completed history snapshot as `copyId`
@@ -176,12 +281,20 @@ function createMockHarness({
             id,
             (checklists.get(id) || []).map((c) => ({ ...c, completed: false }))
           );
-          return { ...cur, copyId: copy.id };
+          return { ...snapshotTask(cur), copyId: copy.id };
         }
         cur.completed = true;
         cur.completedAt = Date.now();
         cur.modifiedAt = Date.now();
-        return { ...cur };
+        const cascadedIds = [];
+        for (const child of tasks.values()) {
+          if (child.parentId === id && !child.completed && !child.deletedAt) {
+            child.completed = true;
+            child.completedAt = Date.now();
+            cascadedIds.push(child.id);
+          }
+        }
+        return { ...snapshotTask(cur), cascadedIds };
       },
       delete: (id) => {
         const cur = tasks.get(id);
@@ -207,8 +320,10 @@ function createMockHarness({
     }),
     getTask: async (pid, tid) => {
       apiCalls.push({ op: "getTask", pid, tid });
-      if (remoteTasks.has(tid)) return { ...remoteTasks.get(tid) };
-      if (completedRemote.has(tid)) return { ...completedRemote.get(tid) };
+      const live = remoteTasks.get(tid);
+      if (live && live.projectId === pid) return { ...live };
+      const done = completedRemote.get(tid);
+      if (done && done.projectId === pid) return { ...done };
       return null;
     },
     createTask: async (payload) => {
@@ -245,7 +360,23 @@ function createMockHarness({
     },
   };
 
-  return { fern, api, lists, tasks, checklists, remoteTasks, completedRemote, apiCalls };
+  return {
+    fern,
+    api,
+    lists,
+    tasks,
+    checklists,
+    remoteTasks,
+    completedRemote,
+    apiCalls,
+    getChecklistReadCount: () => checklistReadCount,
+    getBatchChecklistReadCount: () => batchChecklistReadCount,
+    resetReadCounts: () => {
+      checklistReadCount = 0;
+      batchChecklistReadCount = 0;
+    },
+    getRawKv: (k) => kv.get(k),
+  };
 }
 
 test("date, multi-day all-day, isAllDay inference, reminder, repeat, and checklist conversions", () => {
@@ -1366,4 +1497,678 @@ test("lists: moving to unsynced list never duplicates on next sync; synced move 
   const r4 = await engine.syncNow();
   assert.equal(r4.ok, true);
   assert.equal(r4.stats.pushed, 1);
+});
+
+
+test("P0: checkpointing on mid-sync 429 preserves already-pushed tasks and Phase A/B recurring completions", async () => {
+  const h = createMockHarness({
+    initialLists: [{ id: "fl-work", name: "Work" }],
+    initialTasks: [
+      { id: "ft-1", title: "Push A", listId: "fl-work" },
+      { id: "ft-2", title: "Push B", listId: "fl-work" },
+      { id: "ft-3", title: "Push C", listId: "fl-work" },
+    ],
+    remoteProjects: [{ id: "tp-work", name: "Work" }],
+    remoteTasksByProject: {
+      "tp-work": [
+        {
+          id: "tt-recur",
+          title: "Daily habit",
+          dueDate: formatTickTickDate("2026-11-23", null),
+          isAllDay: true,
+          repeatFlag: "RRULE:FREQ=DAILY;INTERVAL=1",
+        },
+      ],
+    },
+  });
+
+  const engine = createSyncEngine(h.fern, h.api);
+  // First sync: pull tt-recur and push ft-1..3? Let's test push_only 429 first on fresh tasks,
+  // and Phase A/B recurring completion + Phase D 429 together!
+  const origCreate = h.api.createTask;
+  let createsSoFar = 0;
+  h.api.createTask = async (payload) => {
+    createsSoFar += 1;
+    if (createsSoFar === 3) {
+      const err = new Error("Rate limited on #3");
+      err.status = 429;
+      err.fatal = true;
+      throw err;
+    }
+    return origCreate(payload);
+  };
+
+  const r1 = await engine.syncNow();
+  assert.equal(r1.ok, false);
+  assert.equal(h.remoteTasks.size, 3); // tt-recur + Push A + Push B
+  // Phase C + first 2 Phase D links MUST be persisted!
+  const st1 = engine.loadState();
+  assert.ok(st1.tasks["ft-1"], "ft-1 link must survive 429 on ft-3");
+  assert.ok(st1.tasks["ft-2"], "ft-2 link must survive 429 on ft-3");
+  assert.equal(st1.tasks["ft-3"], undefined);
+
+  // Now complete tt-recur in TickTick and fail on ft-3 again with 429!
+  const rec = h.remoteTasks.get("tt-recur");
+  h.remoteTasks.delete("tt-recur");
+  h.completedRemote.set("tt-recur", { ...rec, status: 2, completedTime: new Date().toISOString() });
+  const localRecur = Array.from(h.tasks.values()).find((t) => t.title === "Daily habit");
+  assert.ok(localRecur);
+
+  h.api.createTask = async () => {
+    const err = new Error("Still rate limited");
+    err.status = 429;
+    err.fatal = true;
+    throw err;
+  };
+  const r2 = await engine.syncNow();
+  assert.equal(r2.ok, false);
+  // Phase A/B completion + unlink of localRecur MUST be checkpointed!
+  assert.equal(engine.loadState().tasks[localRecur.id], undefined);
+  assert.equal(h.tasks.get(localRecur.id).dueDate, "2026-11-24");
+
+  // Retry once 429 clears: only ft-3 is created (no duplicates for ft-1/ft-2, no 2nd completion of localRecur!)
+  h.api.createTask = origCreate;
+  const completedCopiesBefore = Array.from(h.tasks.values()).filter(
+    (t) => t.title === "Daily habit" && t.completed
+  ).length;
+  assert.equal(completedCopiesBefore, 1);
+
+  const r3 = await engine.syncNow();
+  assert.equal(r3.ok, true);
+  assert.equal(r3.stats.completed, 0);
+  // 3 local tasks (Push A/B/C) + localRecur pushed since unlinked -> zero duplicates of Push A/B
+  const pushATasks = Array.from(h.remoteTasks.values()).filter((t) => t.title === "Push A");
+  const pushBTasks = Array.from(h.remoteTasks.values()).filter((t) => t.title === "Push B");
+  const pushCTasks = Array.from(h.remoteTasks.values()).filter((t) => t.title === "Push C");
+  assert.equal(pushATasks.length, 1);
+  assert.equal(pushBTasks.length, 1);
+  assert.equal(pushCTasks.length, 1);
+  const completedCopiesAfter = Array.from(h.tasks.values()).filter(
+    (t) => t.title === "Daily habit" && t.completed
+  ).length;
+  assert.equal(completedCopiesAfter, 1);
+});
+
+test("P0: moving a task into a disabled TickTick project NEVER trashes it in Fern", async () => {
+  const h = createMockHarness({
+    settings: { delete_policy: "trash" },
+    initialLists: [
+      { id: "fl-a", name: "Proj A" },
+      { id: "fl-b", name: "Proj B" },
+    ],
+    remoteProjects: [
+      { id: "tp-a", name: "Proj A" },
+      { id: "tp-b", name: "Proj B" },
+    ],
+    remoteTasksByProject: {
+      "tp-a": [{ id: "tt-1", title: "Important task" }],
+      "tp-b": [],
+    },
+  });
+
+  const engine = createSyncEngine(h.fern, h.api);
+  await engine.syncNow();
+  const local = Array.from(h.tasks.values()).find((t) => t.title === "Important task");
+  assert.ok(local);
+
+  // User disables Proj B in Fern, then moves tt-1 from Proj A -> Proj B in TickTick mobile.
+  engine.toggleProjectEnabled("tp-b", false);
+  h.remoteTasks.get("tt-1").projectId = "tp-b";
+
+  const r2 = await engine.syncNow();
+  assert.equal(r2.ok, true);
+  assert.equal(r2.stats.deleted, 0);
+  assert.equal(h.tasks.get(local.id).deletedAt, null, "Live task moved to disabled project must NOT be trashed!");
+  assert.equal(engine.loadState().tasks[local.id].ttProjectId, "tp-b");
+
+  // Even when >5 disabled projects exist, an unverified 404 unlinks safely instead of trashing.
+  const hMany = createMockHarness({
+    settings: { delete_policy: "trash" },
+    initialLists: [{ id: "fl-a", name: "Proj A" }],
+    remoteProjects: [
+      { id: "tp-a", name: "Proj A" },
+      { id: "tp-d1", name: "D1" },
+      { id: "tp-d2", name: "D2" },
+      { id: "tp-d3", name: "D3" },
+      { id: "tp-d4", name: "D4" },
+      { id: "tp-d5", name: "D5" },
+      { id: "tp-d6", name: "D6" },
+    ],
+    remoteTasksByProject: {
+      "tp-a": [{ id: "tt-many", title: "Protected task" }],
+    },
+  });
+  const engMany = createSyncEngine(hMany.fern, hMany.api);
+  await engMany.syncNow();
+  for (let i = 1; i <= 6; i++) engMany.toggleProjectEnabled(`tp-d${i}`, false);
+  hMany.remoteTasks.get("tt-many").projectId = "tp-d6";
+  const rm2 = await engMany.syncNow();
+  assert.equal(rm2.ok, true);
+  assert.equal(rm2.stats.deleted, 0);
+  const localProtected = Array.from(hMany.tasks.values()).find((t) => t.title === "Protected task");
+  assert.equal(localProtected.deletedAt, null);
+});
+
+test("P0: compact state storage scales to 5,000 linked tasks well under Fern's 65,536 JSON-node limit", () => {
+  const h = createMockHarness({});
+  const engine = createSyncEngine(h.fern, h.api);
+  const st = engine.loadState();
+  for (let i = 0; i < 5000; i++) {
+    st.tasks[`ft-${i}`] = {
+      ttId: `tt-${i}`,
+      ttProjectId: "tp-work",
+      baseHash: "0123456789abcdef",
+      lastSyncedAt: 1_700_000_000_000,
+      isRecurring: false,
+      etag: `etag-${i}`,
+    };
+  }
+  // Save via toggleProjectEnabled or direct engine cycle: verify storage.set succeeds & node count is tiny.
+  st.projects["tp-work"] = { fernListId: "fl-work", name: "Work", color: null, enabled: true };
+  // Write legacy first, then trigger engine saveState via toggleProjectEnabled
+  h.fern.storage.set("tt_sync_state_v1", {
+    projects: st.projects,
+    tasksJson: JSON.stringify(st.tasks),
+    unlinkedFernJson: "{}",
+    unlinkedTtJson: "{}",
+  });
+  engine.toggleProjectEnabled("tp-work", true);
+
+  const rawSaved = h.getRawKv("tt_sync_state_v1");
+  const nodeCount = countJsonNodes(rawSaved);
+  assert.ok(nodeCount < 200, `Expected <200 JSON nodes for 5000 tasks, got ${nodeCount}`);
+  assert.equal(rawSaved.ttToFern, undefined, "ttToFern must not be duplicated in KV");
+
+  const reloaded = engine.loadState();
+  assert.equal(Object.keys(reloaded.tasks).length, 5000);
+  assert.equal(reloaded.ttToFern["tt-4999"], "ft-4999");
+});
+
+test("P0: inboxProjectId is never poisoned by non-inbox project and unknown Inbox move does not loop", async () => {
+  const h = createMockHarness({
+    inboxId: null,
+    initialLists: [{ id: "fl-work", name: "Work" }],
+    remoteProjects: [{ id: "tp-work", name: "Work" }],
+    remoteTasksByProject: {
+      "tp-work": [{ id: "tt-1", title: "Task in Work" }],
+    },
+  });
+  h.api.getInboxData = async () => ({ ok: true, inboxId: null, tasks: [] });
+
+  const engine = createSyncEngine(h.fern, h.api);
+  await engine.syncNow();
+  const local = Array.from(h.tasks.values())[0];
+
+  // Move task to Fern Inbox while TickTick inboxProjectId is unknown
+  h.fern.tasks.update(local.id, { listId: null });
+  h.apiCalls.length = 0;
+
+  const r2 = await engine.syncNow();
+  assert.equal(r2.ok, true);
+  assert.equal(engine.loadState().inboxProjectId, null, "Must NEVER poison inboxProjectId with tp-work");
+  assert.equal(r2.stats.pushed, 0, "Must skip move rather than updating in tp-work in an infinite loop");
+  assert.equal(h.apiCalls.filter((c) => c.op === "update").length, 0);
+});
+
+test("P0: single-day timed block, multiday timed w/o endTime, empty TickTick title, and undated repeat are all loop-free", async () => {
+  const h = createMockHarness({
+    simulateSetRepeatAutoDue: true,
+    initialLists: [{ id: "fl-work", name: "Work" }],
+    initialTasks: [
+      {
+        id: "ft-single-block",
+        title: "Calendar block",
+        listId: "fl-work",
+        dueDate: "2026-11-23",
+        dueTime: "10:00",
+        endDate: null,
+        endTime: "11:30",
+      },
+      {
+        id: "ft-multi-no-endtime",
+        title: "Multiday timed",
+        listId: "fl-work",
+        dueDate: "2026-11-23",
+        dueTime: "09:00",
+        endDate: "2026-11-25",
+        endTime: null,
+      },
+    ],
+    remoteProjects: [{ id: "tp-work", name: "Work" }],
+    remoteTasksByProject: {
+      "tp-work": [
+        { id: "tt-empty-title", title: "" },
+        { id: "tt-undated-repeat", title: "Undated daily", repeatFlag: "RRULE:FREQ=DAILY;INTERVAL=1" },
+      ],
+    },
+  });
+
+  const engine = createSyncEngine(h.fern, h.api);
+  const r1 = await engine.syncNow();
+  assert.equal(r1.ok, true);
+  assert.equal(r1.stats.pulled, 2);
+  assert.equal(r1.stats.pushed, 2);
+
+  // Verify single-day timed block pushed BOTH startDate (10:00) and dueDate (11:30)
+  const pushedSingle = Array.from(h.remoteTasks.values()).find((t) => t.title === "Calendar block");
+  assert.equal(parseTickTickDate(pushedSingle.startDate, false).time, "10:00");
+  assert.equal(parseTickTickDate(pushedSingle.dueDate, false).time, "11:30");
+
+  // Edit title of undated repeat remotely so Phase A/B triggers fern.tasks.update()
+  h.remoteTasks.get("tt-undated-repeat").title = "Undated daily edited";
+  const r2 = await engine.syncNow();
+  assert.equal(r2.ok, true);
+  assert.equal(r2.stats.pulled, 1);
+  assert.equal(r2.stats.pushed, 0);
+
+  // Sync #3 MUST be a 100% no-op across all 4 tricky tasks!
+  const r3 = await engine.syncNow();
+  assert.equal(r3.ok, true);
+  assert.equal(r3.stats.pulled, 0);
+  assert.equal(r3.stats.pushed, 0);
+  assert.equal(r3.stats.conflicts, 0);
+});
+
+test("P1/P2: checklist desc priority, kind=CHECKLIST, items[].id preservation, X-DATES <-> ERULE:NAME=CUSTOM", async () => {
+  // X-DATES <-> ERULE:NAME=CUSTOM and X-SKIP=WEEKEND <-> TT_SKIP=WEEKEND round-trip
+  const normCustom = normalizeRepeat("ERULE:NAME=CUSTOM;BYDATE=20261201,20261215");
+  assert.equal(normCustom, "FREQ=DAILY;INTERVAL=1;X-DATES=20261201,20261215");
+  assert.equal(formatRepeatForTickTick(normCustom), "ERULE:NAME=CUSTOM;BYDATE=20261201,20261215");
+  assert.equal(
+    formatRepeatForTickTick("FREQ=DAILY;INTERVAL=1;X-SKIP=WEEKEND"),
+    "RRULE:FREQ=DAILY;INTERVAL=1;TT_SKIP=WEEKEND"
+  );
+  assert.equal(
+    normalizeRepeat("RRULE:FREQ=DAILY;INTERVAL=1;TT_SKIP=WEEKEND"),
+    "FREQ=DAILY;INTERVAL=1;X-SKIP=WEEKEND"
+  );
+
+  const h = createMockHarness({
+    initialLists: [{ id: "fl-work", name: "Work" }],
+    initialTasks: [
+      {
+        id: "ft-cl",
+        title: "Groceries",
+        notes: "Bring reusable bags",
+        listId: "fl-work",
+        _checklist: [
+          { title: "Milk", completed: false },
+          { title: "Bread", completed: true },
+        ],
+      },
+    ],
+    remoteProjects: [{ id: "tp-work", name: "Work" }],
+    remoteTasksByProject: { "tp-work": [] },
+  });
+
+  const origCreate = h.api.createTask;
+  h.api.createTask = async (payload) => {
+    const created = await origCreate(payload);
+    // TickTick assigns persistent item IDs to checklist items
+    created.items = (created.items || []).map((it, idx) => ({ ...it, id: `item-id-${idx + 1}` }));
+    h.remoteTasks.set(created.id, created);
+    return { ...created };
+  };
+
+  const engine = createSyncEngine(h.fern, h.api);
+  await engine.syncNow();
+
+  const remote = Array.from(h.remoteTasks.values())[0];
+  assert.equal(remote.kind, "CHECKLIST");
+  assert.equal(remote.desc, "Bring reusable bags");
+  assert.equal(remote.content, "");
+
+  // Simulate mobile TickTick updating `desc` while leaving stale `content`
+  remote.content = "Old stale content";
+  remote.desc = "Updated mobile desc";
+  const r2 = await engine.syncNow();
+  assert.equal(r2.ok, true);
+  assert.equal(r2.stats.pulled, 1);
+  assert.equal(h.tasks.get("ft-cl").notes, "Updated mobile desc");
+
+  // Edit checklist in Fern -> push must preserve existing TickTick `items[].id`
+  h.fern.tasks.update("ft-cl", {
+    checklist: [
+      { title: "Milk", completed: true },
+      { title: "Eggs", completed: false },
+    ],
+  });
+  h.apiCalls.length = 0;
+  const r3 = await engine.syncNow();
+  assert.equal(r3.ok, true);
+  const upd = h.apiCalls.find((c) => c.op === "update");
+  assert.equal(upd.payload.items[0].id, "item-id-1");
+  assert.equal(upd.payload.items[1].id, undefined);
+});
+
+test("P1: duplicate TickTick project names get distinct Fern lists, archived Fern list auto-disables, renames sync, NOTE projects skipped", async () => {
+  const h = createMockHarness({
+    initialLists: [
+      { id: "fl-proj-1", name: "Projects" },
+      { id: "fl-arch", name: "Archived List" },
+    ],
+    remoteProjects: [
+      { id: "tp-p1", name: "Projects" },
+      { id: "tp-p2", name: "Projects" },
+      { id: "tp-arch", name: "Archived List" },
+      { id: "tp-note", name: "Scratchpad", kind: "NOTE" },
+    ],
+    remoteTasksByProject: {
+      "tp-p1": [{ id: "tt-1", title: "In P1" }],
+      "tp-p2": [{ id: "tt-2", title: "In P2" }],
+      "tp-arch": [{ id: "tt-a", title: "In Arch" }],
+      "tp-note": [{ id: "tt-n", title: "Note item" }],
+    },
+  });
+
+  const engine = createSyncEngine(h.fern, h.api);
+  await engine.syncNow();
+  const st1 = engine.loadState();
+
+  assert.ok(st1.projects["tp-p1"].fernListId);
+  assert.ok(st1.projects["tp-p2"].fernListId);
+  assert.notEqual(
+    st1.projects["tp-p1"].fernListId,
+    st1.projects["tp-p2"].fernListId,
+    "Same-name TickTick projects must never share one Fern listId"
+  );
+  assert.equal(st1.projects["tp-note"], undefined, "NOTE projects must be skipped");
+
+  // Archive fl-arch in Fern and rename tp-p1 in TickTick
+  h.lists.find((l) => l.id === "fl-arch").archived = true;
+  h.api.listProjects = async () => [
+    { id: "tp-p1", name: "Projects Renamed" },
+    { id: "tp-p2", name: "Projects" },
+    { id: "tp-arch", name: "Archived List" },
+  ];
+  const listCountBefore = h.lists.length;
+
+  await engine.syncNow();
+  const st2 = engine.loadState();
+  assert.equal(st2.projects["tp-arch"].enabled, false, "Archived linked list must auto-disable");
+  assert.equal(st2.projects["tp-arch"].fernListId, "fl-arch");
+  assert.equal(h.lists.length, listCountBefore, "Must NOT create duplicate Fern list for archived list");
+  assert.equal(h.lists.find((l) => l.id === st2.projects["tp-p1"].fernListId).name, "Projects Renamed");
+});
+
+test("P1: Won't Do status=-1, push_only closed unlink, black-hole recovery, return from unsynced list, depth>4 Phase C isolation, enableLocalList lock, N+1 checklist skip, batched pure moves", async () => {
+  const h = createMockHarness({
+    enableBatchChecklists: true,
+    initialLists: [
+      { id: "fl-work", name: "Work" },
+      { id: "fl-home", name: "Home" },
+      { id: "fl-local", name: "Local Only" },
+    ],
+    remoteProjects: [
+      { id: "tp-work", name: "Work" },
+      { id: "tp-home", name: "Home" },
+    ],
+    remoteTasksByProject: {
+      "tp-work": [
+        { id: "tt-wd", title: "Wont do task", etag: "e1" },
+        { id: "tt-pushonly", title: "Push only closed", etag: "e2" },
+        { id: "tt-return", title: "Bounce task", etag: "e3" },
+        { id: "tt-m1", title: "Pure move 1", etag: "e4" },
+        { id: "tt-m2", title: "Pure move 2", etag: "e5" },
+      ],
+      "tp-home": [],
+    },
+  });
+  h.api.moveTasks = async (moves) => {
+    h.apiCalls.push({ op: "moveTasks", moves });
+    return moves.map((m) => {
+      const rt = h.remoteTasks.get(m.taskId);
+      if (rt) rt.projectId = m.toProjectId;
+      return { id: m.taskId, etag: `moved-${m.taskId}` };
+    });
+  };
+  h.api.moveTask = async (fromPid, toPid, tid) => {
+    h.apiCalls.push({ op: "moveTask", fromPid, toPid, tid });
+    const rt = h.remoteTasks.get(tid);
+    if (rt) rt.projectId = toPid;
+    return [{ id: tid, etag: `moved-${tid}` }];
+  };
+
+  const engine = createSyncEngine(h.fern, h.api);
+  await engine.syncNow();
+
+  // N+1 check: tasks without checklists must make ZERO per-task checklist() reads!
+  assert.equal(h.getChecklistReadCount(), 0);
+
+  const tWd = Array.from(h.tasks.values()).find((t) => t.title === "Wont do task");
+  const tPushOnly = Array.from(h.tasks.values()).find((t) => t.title === "Push only closed");
+  const tReturn = Array.from(h.tasks.values()).find((t) => t.title === "Bounce task");
+  const tM1 = Array.from(h.tasks.values()).find((t) => t.title === "Pure move 1");
+  const tM2 = Array.from(h.tasks.values()).find((t) => t.title === "Pure move 2");
+
+  // 1. Won't Do (status: -1) in TickTick -> sets wontDoAt (NOT completed) in Fern
+  const wdRemote = h.remoteTasks.get("tt-wd");
+  h.remoteTasks.delete("tt-wd");
+  h.completedRemote.set("tt-wd", { ...wdRemote, status: -1 });
+
+  // 2. Pure moves (2 tasks moved Work -> Home) -> batched into 1 moveTasks call & ZERO updateTask calls!
+  h.fern.tasks.update(tM1.id, { listId: "fl-home" });
+  h.fern.tasks.update(tM2.id, { listId: "fl-home" });
+
+  // 3. Bounce task moved to unsynced Local Only list
+  h.fern.tasks.update(tReturn.id, { listId: "fl-local" });
+
+  h.apiCalls.length = 0;
+  await engine.syncNow();
+  assert.ok(h.tasks.get(tWd.id).wontDoAt, "status=-1 must set wontDoAt");
+  assert.equal(h.tasks.get(tWd.id).completed, false, "status=-1 must NOT mark completed");
+  assert.equal(h.apiCalls.filter((c) => c.op === "moveTasks").length, 1);
+  assert.equal(h.apiCalls.filter((c) => c.op === "update").length, 0);
+
+  // 4. Bounce task moved BACK from Local Only -> Work -> re-links tt-return instead of creating duplicate!
+  h.fern.tasks.update(tReturn.id, { listId: "fl-work" });
+  h.apiCalls.length = 0;
+  await engine.syncNow();
+  assert.equal(h.apiCalls.filter((c) => c.op === "create").length, 0, "Returning task must re-link, not duplicate");
+  assert.equal(engine.loadState().tasks[tReturn.id].ttId, "tt-return");
+
+  // 5. push_only closed task unlinks so subsequent syncs make ZERO getTask probes
+  const poRemote = h.remoteTasks.get("tt-pushonly");
+  h.remoteTasks.delete("tt-pushonly");
+  h.completedRemote.set("tt-pushonly", { ...poRemote, status: 2 });
+  h.apiCalls.length = 0;
+  await engine.syncNow({ direction: "push_only" });
+  assert.equal(h.apiCalls.filter((c) => c.op === "getTask").length, 1);
+  assert.equal(engine.loadState().tasks[tPushOnly.id], undefined);
+  h.apiCalls.length = 0;
+  await engine.syncNow({ direction: "push_only" });
+  assert.equal(h.apiCalls.filter((c) => c.op === "getTask").length, 0);
+
+  // 6. Phase C deep nesting (>4 levels) degrades to top-level WITHOUT rolling back batch!
+  h.remoteTasks.set("tt-d0", { id: "tt-d0", projectId: "tp-work", title: "L0", status: 0 });
+  h.remoteTasks.set("tt-d1", { id: "tt-d1", projectId: "tp-work", title: "L1", parentId: "tt-d0", status: 0 });
+  h.remoteTasks.set("tt-d2", { id: "tt-d2", projectId: "tp-work", title: "L2", parentId: "tt-d1", status: 0 });
+  h.remoteTasks.set("tt-d3", { id: "tt-d3", projectId: "tp-work", title: "L3", parentId: "tt-d2", status: 0 });
+  h.remoteTasks.set("tt-d4", { id: "tt-d4", projectId: "tp-work", title: "L4", parentId: "tt-d3", status: 0 });
+  h.remoteTasks.set("tt-d5", { id: "tt-d5", projectId: "tp-work", title: "L5-too-deep", parentId: "tt-d4", status: 0 });
+
+  const rDeep = await engine.syncNow();
+  assert.equal(rDeep.ok, true);
+  assert.equal(rDeep.stats.pulled, 6);
+  const l5 = Array.from(h.tasks.values()).find((t) => t.title === "L5-too-deep");
+  assert.ok(l5, "L5 task must still be imported instead of aborting batch");
+  assert.equal(l5.parentId, null, "L5 falls back to top-level when depth > 4");
+
+  // 7. Concurrent double-click on enableLocalList only creates ONE project
+  let createProjCalls = 0;
+  h.api.createProject = async (name) => {
+    createProjCalls += 1;
+    await new Promise((r) => setTimeout(r, 20));
+    return { id: `tp-new-${createProjCalls}`, name };
+  };
+  const [en1, en2] = await Promise.all([
+    engine.enableLocalList("fl-local"),
+    engine.enableLocalList("fl-local"),
+  ]);
+  assert.equal(createProjCalls, 1);
+  assert.equal(en1.ok, true);
+  assert.equal(en2.skipped, true);
+
+  // 8. Black-hole recovery: task linked to disabled project moved to active Fern list recovers on push
+  engine.toggleProjectEnabled("tp-home", false);
+  h.fern.tasks.update(tM1.id, { listId: "fl-work" });
+  h.apiCalls.length = 0;
+  const rRecover = await engine.syncNow();
+  assert.equal(rRecover.ok, true);
+  assert.equal(engine.loadState().tasks[tM1.id].ttProjectId, "tp-work");
+});
+
+test("P0/P1: ticktick_api preserves refresh_token on transient 401 refresh failure & missing config, retries GET 503, persists 429 cooldown", async () => {
+  const kv = new Map();
+  const secrets = new Set(["access_token", "refresh_token"]);
+  let expiredEvents = 0;
+  let setupReady = true;
+  let getAttempts = 0;
+
+  const mockFern = {
+    settings: {
+      get: () => (setupReady ? "cid-1" : ""),
+      hasSecret: (k) => (k === "client_secret" ? setupReady : secrets.has(k)),
+    },
+    storage: {
+      get: (k) => (kv.has(k) ? structuredClone(kv.get(k)) : null),
+      set: (k, v) => {
+        kv.set(k, structuredClone(v));
+        return true;
+      },
+    },
+    oauth: {
+      refresh: async () => {
+        throw new Error("connection timed out");
+      },
+      clearTokens: (keys) => {
+        for (const k of keys) secrets.delete(k);
+      },
+    },
+    http: {
+      fetch: async (url) => {
+        if (url.endsWith("/project")) {
+          getAttempts += 1;
+          if (getAttempts === 1) {
+            return { ok: false, status: 503, headers: {}, text: () => "Service Unavailable" };
+          }
+          if (getAttempts === 2) {
+            return { ok: true, status: 200, headers: {}, text: () => "[]" };
+          }
+          return { ok: false, status: 401, headers: {}, text: () => "unauthorized" };
+        }
+        return { ok: false, status: 429, headers: { "retry-after": "45" }, text: () => "slow down" };
+      },
+    },
+  };
+
+  const api = createTickTickClient(mockFern, {
+    retryDelaysMs: [5],
+    onAuthExpired: () => {
+      expiredEvents += 1;
+    },
+  });
+
+  // 1. GET 503 retries automatically and succeeds
+  const projs = await api.listProjects();
+  assert.deepEqual(projs, []);
+  assert.equal(getAttempts, 2);
+
+  // 2. Transient network failure during 401 refresh MUST keep tokens and NOT call onAuthExpired
+  await assert.rejects(() => api.listProjects(), (err) => err.code === "REFRESH_TRANSIENT" && err.fatal);
+  assert.equal(secrets.has("access_token"), true);
+  assert.equal(secrets.has("refresh_token"), true);
+  assert.equal(expiredEvents, 0);
+
+  // 3. Temporarily missing client_id/client_secret MUST keep tokens
+  setupReady = false;
+  await assert.rejects(() => api.listProjects(), (err) => err.code === "AUTH_CONFIG_INCOMPLETE" && err.fatal);
+  assert.equal(secrets.has("refresh_token"), true);
+  assert.equal(expiredEvents, 0);
+
+  // 4. 429 cooldown persists across client re-instantiation
+  await assert.rejects(() => api.updateTask("t1", { title: "x" }), (err) => err.status === 429);
+  const api2 = createTickTickClient(mockFern, { retryDelaysMs: [5] });
+  assert.ok(api2.getRateLimitedUntil() > Date.now(), "429 cooldown must persist via fern.storage");
+});
+
+test("P2: hardened OAuth worker rejects missing Content-Type, mismatched client_id, and handles upstream timeout / HTML 502", async () => {
+  const env = { TICKTICK_CLIENT_ID: "cid-123", TICKTICK_CLIENT_SECRET: "sec-456" };
+  const origFetch = globalThis.fetch;
+
+  try {
+    // 1. Missing Content-Type -> 415
+    const rNoCt = await worker.fetch(
+      new Request("https://worker.test/token", {
+        method: "POST",
+        body: "grant_type=refresh_token&refresh_token=rt1",
+      }),
+      env
+    );
+    // Note: Request with string body sets text/plain; explicitly clear content-type too
+    const reqNoCt = new Request("https://worker.test/token", { method: "POST" });
+    assert.equal(rNoCt.status, 415);
+    const rEmptyCt = await worker.fetch(reqNoCt, env);
+    assert.equal(rEmptyCt.status, 415);
+
+    // 2. Mismatched client_id -> 400 invalid_client
+    const rBadCid = await worker.fetch(
+      new Request("https://worker.test/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: "rt1",
+          client_id: "wrong-client",
+        }).toString(),
+      }),
+      env
+    );
+    assert.equal(rBadCid.status, 400);
+    assert.equal((await rBadCid.json()).error, "invalid_client");
+
+    // 3. Upstream timeout -> 504 gateway_timeout JSON
+    globalThis.fetch = async () => {
+      const err = new Error("timed out");
+      err.name = "TimeoutError";
+      throw err;
+    };
+    const rTimeout = await worker.fetch(
+      new Request("https://worker.test/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: "rt1",
+          client_id: "cid-123",
+        }).toString(),
+      }),
+      env
+    );
+    assert.equal(rTimeout.status, 504);
+    assert.equal((await rTimeout.json()).error, "gateway_timeout");
+
+    // 4. Upstream HTML 502 page -> wrapped cleanly as JSON
+    globalThis.fetch = async () =>
+      new Response("<html><body>502 Bad Gateway</body></html>", {
+        status: 502,
+        headers: { "Content-Type": "text/html" },
+      });
+    const rHtml = await worker.fetch(
+      new Request("https://worker.test/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: "rt1",
+        }).toString(),
+      }),
+      env
+    );
+    assert.equal(rHtml.status, 502);
+    const body = await rHtml.json();
+    assert.equal(body.error, "upstream_error");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

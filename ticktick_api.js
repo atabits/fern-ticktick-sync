@@ -9,6 +9,15 @@ export const TICKTICK_SCOPES = ["tasks:read", "tasks:write"];
 const DEFAULT_RATE_LIMIT_MS = 60_000;
 const MIN_RATE_LIMIT_MS = 5_000;
 const MAX_RATE_LIMIT_MS = 600_000;
+const RATE_LIMIT_KEY = "tt_rate_limit_v1";
+const RETRYABLE_GET_STATUSES = new Set([500, 502, 503, 504]);
+const PERMANENT_OAUTH_ERRORS = new Set([
+  "invalid_grant",
+  "invalid_token",
+  "invalid_client",
+  "unauthorized_client",
+  "access_denied",
+]);
 
 function createApiError(message, meta = {}) {
   const err = new Error(message);
@@ -16,7 +25,46 @@ function createApiError(message, meta = {}) {
   if (meta.code !== undefined) err.code = meta.code;
   err.fatal = Boolean(meta.fatal);
   if (meta.retryAfterMs !== undefined) err.retryAfterMs = meta.retryAfterMs;
+  if (meta.transient !== undefined) err.transient = Boolean(meta.transient);
   return err;
+}
+
+async function sleepMs(ms) {
+  if (!ms || ms <= 0) return;
+  if (typeof globalThis.setTimeout === "function") {
+    await new Promise((resolve) => globalThis.setTimeout(resolve, ms));
+  } else {
+    await Promise.resolve();
+  }
+}
+
+function classifyRefreshError(err) {
+  if (err && typeof err === "object") {
+    if (err.transient === true) return "transient";
+    if (err.transient === false) return "invalid_grant";
+    if (typeof err.oauthError === "string") {
+      const code = err.oauthError.trim().toLowerCase();
+      if (PERMANENT_OAUTH_ERRORS.has(code)) return "invalid_grant";
+    }
+    if (typeof err.status === "number") {
+      if (err.status === 400 || err.status === 401) return "invalid_grant";
+      if (err.status === 429 || err.status >= 500) return "transient";
+    }
+  }
+  const msg = String(err && err.message ? err.message : err || "").toLowerCase();
+  if (
+    /\bhttp\s*(400|401)\b/.test(msg) ||
+    msg.includes("invalid_grant") ||
+    msg.includes("invalid_token") ||
+    msg.includes("invalid_client") ||
+    msg.includes("unauthorized_client") ||
+    msg.includes("access_denied") ||
+    msg.includes("token expired") ||
+    msg.includes("refresh token has expired")
+  ) {
+    return "invalid_grant";
+  }
+  return "transient";
 }
 
 function requireId(val, name) {
@@ -61,6 +109,35 @@ export function createTickTickClient(fern, options = {}) {
   let refreshPromise = null;
   let rateLimitedUntil = 0;
 
+  function loadPersistedRateLimit() {
+    try {
+      if (fern.storage && typeof fern.storage.get === "function") {
+        const stored = fern.storage.get(RATE_LIMIT_KEY);
+        const until = Number(stored && typeof stored === "object" ? stored.until : stored);
+        if (Number.isFinite(until) && until > Date.now() && until <= Date.now() + MAX_RATE_LIMIT_MS) {
+          rateLimitedUntil = until;
+        }
+      }
+    } catch (_err) {
+      // Ignore storage read errors in minimal test mocks
+    }
+  }
+
+  function persistRateLimit(until) {
+    rateLimitedUntil = until;
+    try {
+      if (fern.storage && typeof fern.storage.set === "function") {
+        fern.storage.set(RATE_LIMIT_KEY, until > 0 ? { until } : null);
+      }
+    } catch (_err) {
+      // Best-effort persistence
+    }
+  }
+
+  loadPersistedRateLimit();
+
+  const retryDelaysMs = Array.isArray(options.retryDelaysMs) ? options.retryDelaysMs : [200];
+
   function defaultOAuthSetup() {
     const clientId = String(fern.settings.get("client_id") || "").trim();
     const hasSecret = Boolean(fern.settings.hasSecret("client_secret"));
@@ -83,9 +160,17 @@ export function createTickTickClient(fern, options = {}) {
   async function tryRefreshToken() {
     if (refreshPromise) return refreshPromise;
     refreshPromise = (async () => {
-      if (!fern.settings.hasSecret("refresh_token")) return false;
+      if (!fern.settings.hasSecret("refresh_token")) {
+        return { outcome: "no_refresh_token" };
+      }
       const setup = getOAuthSetup();
-      if (!setup || !setup.ready || !setup.clientId || !setup.tokenUrl) return false;
+      if (!setup || !setup.ready || !setup.clientId || !setup.tokenUrl) {
+        return {
+          outcome: "config_missing",
+          message:
+            "TickTick OAuth Client ID or Client Secret is missing in plugin settings. Restore them to refresh your session.",
+        };
+      }
       try {
         const res = await fern.oauth.refresh({
           tokenUrl: setup.tokenUrl,
@@ -97,9 +182,18 @@ export function createTickTickClient(fern, options = {}) {
           saveAccessTokenAs: "access_token",
           saveRefreshTokenAs: "refresh_token",
         });
-        return Boolean(res === undefined || res === null || res.ok !== false);
-      } catch (_err) {
-        return false;
+        if (res === undefined || res === null || res.ok !== false) {
+          return { outcome: "refreshed" };
+        }
+        return {
+          outcome: classifyRefreshError(res),
+          message: String(res.error || res.message || "OAuth refresh failed"),
+        };
+      } catch (err) {
+        return {
+          outcome: classifyRefreshError(err),
+          message: String(err && err.message ? err.message : err),
+        };
       }
     })();
     try {
@@ -109,11 +203,13 @@ export function createTickTickClient(fern, options = {}) {
     }
   }
 
-  function handleUnrecoverable401() {
+  function handleUnrecoverable401(clearRefreshToken = true) {
     const msg = "TickTick token expired (HTTP 401). Please sign in again via OAuth.";
     try {
       if (fern.oauth && typeof fern.oauth.clearTokens === "function") {
-        fern.oauth.clearTokens(["access_token", "refresh_token"]);
+        fern.oauth.clearTokens(
+          clearRefreshToken ? ["access_token", "refresh_token"] : ["access_token"]
+        );
       }
     } catch (_err) {
       // Best-effort token clearing
@@ -151,21 +247,71 @@ export function createTickTickClient(fern, options = {}) {
       opts.body = JSON.stringify(body);
     }
 
-    const resp = await fern.http.fetch(url, opts);
+    const canRetryTransient = method === "GET" && retryDelaysMs.length > 0;
+    const maxAttempts = canRetryTransient ? retryDelaysMs.length + 1 : 1;
+    let resp = null;
+    let lastNetErr = null;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        resp = await fern.http.fetch(url, opts);
+        lastNetErr = null;
+      } catch (err) {
+        lastNetErr = err;
+        if (attempt + 1 < maxAttempts) {
+          await sleepMs(retryDelaysMs[attempt]);
+          continue;
+        }
+        throw createApiError(
+          `TickTick API ${method} ${path} network error: ${String(err && err.message ? err.message : err)}`,
+          { code: "NETWORK_ERROR", transient: true }
+        );
+      }
+
+      if (canRetryTransient && RETRYABLE_GET_STATUSES.has(resp.status) && attempt + 1 < maxAttempts) {
+        await sleepMs(retryDelaysMs[attempt]);
+        continue;
+      }
+      break;
+    }
+
+    if (lastNetErr) {
+      throw lastNetErr;
+    }
 
     if (resp.status === 401) {
       if (allowRetry401) {
-        const ok = await tryRefreshToken();
-        if (ok) {
+        const refreshRes = await tryRefreshToken();
+        if (refreshRes.outcome === "refreshed") {
           return request(method, path, body, { allowRetry401: false, allow404, expectJson });
         }
+        if (refreshRes.outcome === "config_missing") {
+          throw createApiError(refreshRes.message, {
+            status: 401,
+            code: "AUTH_CONFIG_INCOMPLETE",
+            fatal: true,
+            transient: true,
+          });
+        }
+        if (refreshRes.outcome === "transient") {
+          throw createApiError(
+            `Temporary error refreshing TickTick session (tokens kept): ${refreshRes.message || "network error"}`,
+            {
+              status: 503,
+              code: "REFRESH_TRANSIENT",
+              fatal: true,
+              transient: true,
+            }
+          );
+        }
+        handleUnrecoverable401(refreshRes.outcome !== "no_refresh_token");
       }
-      handleUnrecoverable401();
+      handleUnrecoverable401(true);
     }
 
     if (resp.status === 429) {
       const retryAfterMs = parseRetryAfterMs(resp);
-      rateLimitedUntil = Date.now() + retryAfterMs;
+      persistRateLimit(Date.now() + retryAfterMs);
       throw createApiError(
         "TickTick rate limit reached (HTTP 429). Sync paused temporarily.",
         { status: 429, code: "RATE_LIMITED", fatal: true, retryAfterMs }
@@ -216,7 +362,7 @@ export function createTickTickClient(fern, options = {}) {
     },
 
     resetRateLimit() {
-      rateLimitedUntil = 0;
+      persistRateLimit(0);
     },
 
     async listProjects() {
@@ -258,6 +404,22 @@ export function createTickTickClient(fern, options = {}) {
       const safeLabel = rawLabel && rawLabel.toLowerCase() === lowerName ? rawLabel : lowerName;
       const res = await request("POST", "/tag", { name: lowerName, label: safeLabel });
       return res.data || { name: lowerName, label: safeLabel };
+    },
+
+    async moveTasks(moves) {
+      if (!Array.isArray(moves) || moves.length === 0) return [];
+      const sanitized = moves.map((m) => ({
+        fromProjectId: requireId(m && m.fromProjectId, "fromProjectId"),
+        toProjectId: requireId(m && m.toProjectId, "toProjectId"),
+        taskId: requireId(m && m.taskId, "taskId"),
+      }));
+      const out = [];
+      for (let i = 0; i < sanitized.length; i += 50) {
+        const chunk = sanitized.slice(i, i + 50);
+        const res = await request("POST", "/task/move", chunk);
+        if (Array.isArray(res.data)) out.push(...res.data);
+      }
+      return out;
     },
 
     async moveTask(fromProjectId, toProjectId, taskId) {
