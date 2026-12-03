@@ -15,7 +15,14 @@
     "lists:write",
     "storage",
     "clipboard",
-    { "network": ["api.ticktick.com", "ticktick.com"] }
+    {
+      "network": [
+        "api.ticktick.com",
+        "ticktick.com",
+        "api.dida365.com",
+        "dida365.com"
+      ]
+    }
   ],
   "activation_events": [
     "onStartup",
@@ -49,11 +56,22 @@
   },
   "settings": [
     {
+      "key": "region",
+      "type": "select",
+      "label": "Account Region",
+      "description": "Choose TickTick (Global: ticktick.com) or Dida365 / 滴答清单 (China: dida365.com).",
+      "options": [
+        { "label": "TickTick (Global — ticktick.com)", "value": "global" },
+        { "label": "Dida365 / 滴答清单 (China — dida365.com)", "value": "cn" }
+      ],
+      "default": "global"
+    },
+    {
       "key": "client_id",
       "type": "text",
       "label": "Client ID",
-      "description": "OAuth Client ID from developer.ticktick.com/manage (set Redirect URL to http://127.0.0.1:18481/callback).",
-      "placeholder": "Paste from developer.ticktick.com/manage",
+      "description": "OAuth Client ID from developer.ticktick.com/manage or developer.dida365.com/manage (set Redirect URL to http://127.0.0.1:18481/callback).",
+      "placeholder": "Paste from Developer Portal",
       "default": ""
     },
     {

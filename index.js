@@ -4,9 +4,8 @@ import fern from "fern";
 import * as ui from "fern:ui";
 import {
   createTickTickClient,
-  TICKTICK_AUTHORIZE_URL,
+  getRegionEndpoints,
   TICKTICK_SCOPES,
-  TICKTICK_TOKEN_URL,
 } from "./ticktick_api.js";
 import { createSyncEngine, INBOX_KEY } from "./sync_engine.js";
 
@@ -16,7 +15,6 @@ const DIRTY_PUSH_TIMER_ID = "ticktick-dirty-push";
 const DIRTY_PUSH_DELAY_MS = 10_000;
 const MIN_TIMER_MS = 10_000;
 const MAX_DIRTY_RESCHEDULE_MS = 600_000;
-const DEVELOPER_PORTAL_URL = "https://developer.ticktick.com/manage";
 const OAUTH_TIMEOUT_SEC = 120;
 
 // Fixed loopback callback handled automatically by Fern — user never edits host/port.
@@ -55,12 +53,20 @@ function t(ru, en, zh = en) {
   return en;
 }
 
+function getCurrentRegionEndpoints() {
+  return getRegionEndpoints(fern.settings.get("region"));
+}
+
 function getOAuthSetup() {
-  if (OFFICIAL_OAUTH.clientId && OFFICIAL_OAUTH.tokenBrokerUrl) {
+  const endpoints = getCurrentRegionEndpoints();
+  if (endpoints.region === "global" && OFFICIAL_OAUTH.clientId && OFFICIAL_OAUTH.tokenBrokerUrl) {
     return {
       mode: "official",
+      region: endpoints.region,
       clientId: OFFICIAL_OAUTH.clientId,
+      authorizeUrl: endpoints.authorizeUrl,
       tokenUrl: OFFICIAL_OAUTH.tokenBrokerUrl,
+      developerPortalUrl: endpoints.developerPortalUrl,
       clientSecretKey: undefined,
       tokenAuth: "body",
       ready: true,
@@ -70,9 +76,12 @@ function getOAuthSetup() {
   const hasSecret = fern.settings.hasSecret("client_secret");
   return {
     mode: "personal",
+    region: endpoints.region,
     clientId,
     hasSecret,
-    tokenUrl: TICKTICK_TOKEN_URL,
+    authorizeUrl: endpoints.authorizeUrl,
+    tokenUrl: endpoints.tokenUrl,
+    developerPortalUrl: endpoints.developerPortalUrl,
     clientSecretKey: hasSecret ? "client_secret" : undefined,
     tokenAuth: "basic",
     ready: Boolean(clientId && hasSecret),
@@ -153,8 +162,9 @@ function formatProgressPhase(phase) {
 }
 
 function openTickTickPortalWithCopy() {
+  const endpoints = getCurrentRegionEndpoints();
   fern.system.clipboardWrite(REDIRECT_URI);
-  fern.system.openExternal(DEVELOPER_PORTAL_URL);
+  fern.system.openExternal(endpoints.developerPortalUrl);
   fern.ui.toast(
     t(
       `Адрес ${REDIRECT_URI} уже в буфере — вставьте его в OAuth redirect URL`,
@@ -200,7 +210,7 @@ async function startOAuthLogin() {
       "info"
     );
     const res = await fern.oauth.authorize({
-      authorizeUrl: TICKTICK_AUTHORIZE_URL,
+      authorizeUrl: setup.authorizeUrl,
       tokenUrl: setup.tokenUrl,
       clientId: setup.clientId,
       clientSecretKey: setup.clientSecretKey,

@@ -488,8 +488,26 @@ export function formatRepeatForTickTick(normRepeat) {
   return `RRULE:${ttSkipNormalized}`;
 }
 
+const MARKDOWN_IMAGE_RE = /!\[[^\]]*\]\(([^)]+)\)/;
+
 export function normalizeTitle(title) {
   return String(title || "").trim().replace(/\s+/g, " ");
+}
+
+/**
+ * Resolves a canonical non-empty title for a task.
+ * When TickTick returns an empty title for an image-only capture whose notes
+ * contain Markdown image syntax (`![image](...)`), uses `[Image]` instead of
+ * `Untitled` while keeping 3-way sync fingerprints identical and loop-free.
+ */
+export function resolveTaskTitle(rawTitle, notes) {
+  const cleaned = normalizeTitle(rawTitle);
+  if (cleaned) return cleaned;
+  const trimmedNotes = String(notes || "").trim();
+  if (trimmedNotes && MARKDOWN_IMAGE_RE.test(trimmedNotes)) {
+    return "[Image]";
+  }
+  return "Untitled";
 }
 
 export function normalizeChecklist(items) {
@@ -613,9 +631,10 @@ export function normalizeTickTickTask(ttTask, fernListId = null, fernParentId = 
         ? ttTask.desc
         : "";
 
+  const trimmedNotes = notes.trim();
   return {
-    title: normalizeTitle(ttTask.title) || "Untitled",
-    notes: notes.trim(),
+    title: resolveTaskTitle(ttTask.title, trimmedNotes),
+    notes: trimmedNotes,
     listId: fernListId || null,
     parentId: fernParentId || null,
     priority: ttPriorityToFern(ttTask.priority),
@@ -663,9 +682,10 @@ export function normalizeFernTask(fernTask, checklistItems = []) {
         )
       : [];
 
+  const trimmedNotes = String(fernTask.notes || "").trim();
   return {
-    title: normalizeTitle(fernTask.title) || "Untitled",
-    notes: String(fernTask.notes || "").trim(),
+    title: resolveTaskTitle(fernTask.title, trimmedNotes),
+    notes: trimmedNotes,
     listId: fernTask.listId || null,
     parentId: fernTask.parentId || null,
     priority: ttPriorityToFern(fernPriorityToTt(fernTask.priority)),
