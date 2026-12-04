@@ -6,6 +6,7 @@ import { registerHooks } from "node:module";
 const kv = new Map();
 const secrets = new Set();
 const settings = new Map();
+let mockLists = [];
 const views = new Map();
 const commands = new Map();
 const eventListeners = new Map();
@@ -70,7 +71,7 @@ globalThis.__MOCK_FERN__ = {
     fetch: (url, opts) => mockFetchImpl(url, opts),
   },
   lists: {
-    all: () => [],
+    all: () => mockLists.map((l) => ({ ...l })),
     create: (d) => ({ id: "fl-1", ...d }),
   },
   tasks: {
@@ -264,5 +265,72 @@ test("index.js: refreshView skips unmounted views, omits duplicate Beta badge, s
   );
   assert.ok(cooldownText.length >= 1, "429 cooldown banner must be visible when rate-limited");
 
+  plugin.deactivate();
+});
+
+test("index.js: Projects tab renders nested breadcrumb paths, filters transitively archived & note projects, and shows Dida365 brand for cn", () => {
+  kv.clear();
+  secrets.clear();
+  settings.clear();
+  timers.clear();
+  toasts.length = 0;
+  currentLocale = "en-US";
+
+  settings.set("region", "cn");
+  settings.set("client_id", "cid-cn");
+  secrets.add("client_secret");
+  secrets.add("access_token");
+  secrets.add("refresh_token");
+
+  mockLists = [
+    { id: "fl-work", name: "Work", parentId: null, kind: "task", archived: false, completedAt: null },
+    { id: "fl-be", name: "Backend", parentId: "fl-work", kind: "task", archived: false, completedAt: null },
+    { id: "fl-arch-root", name: "Old", parentId: null, kind: "task", archived: true, completedAt: null },
+    { id: "fl-arch-child", name: "HiddenSub", parentId: "fl-arch-root", kind: "task", archived: false, completedAt: null },
+    { id: "fl-note-proj", name: "ScratchNotes", parentId: null, kind: "note", archived: false, completedAt: null },
+  ];
+
+  kv.set("tt_sync_state_v1", {
+    projects: {
+      "tp-work": { fernListId: "fl-work", name: "Work", enabled: true },
+    },
+    inboxEnabled: true,
+    tasksJson: "{}",
+    unlinkedFernJson: "{}",
+    unlinkedTtJson: "{}",
+  });
+
+  plugin.activate();
+  const view = views.get("sync");
+  view.mount();
+
+  // Switch back to the Projects ("lists") tab in case previous test left it on "advanced"
+  let tree = view.render();
+  const tabs = findNodes(tree, (n) => n.type === "segmented_tabs")[0];
+  assert.equal(tabs.options[0].label, "Projects");
+  tabs.onChange("lists");
+  tree = view.render();
+
+  const heading = findNodes(tree, (n) => n.type === "heading")[0];
+  assert.equal(heading.text, "Dida365");
+
+  const checkboxes = findNodes(tree, (n) => n.type === "checkbox");
+  const labels = checkboxes.map((c) => c.label);
+  assert.ok(
+    labels.some((l) => l.includes("Work / Backend") && l.includes("Dida365")),
+    `Expected nested breadcrumb label with Dida365, got: ${JSON.stringify(labels)}`
+  );
+  assert.equal(
+    labels.some((l) => l.includes("HiddenSub")),
+    false,
+    "Transitively archived subproject must not appear in local-only projects"
+  );
+  assert.equal(
+    labels.some((l) => l.includes("ScratchNotes")),
+    false,
+    "Note project must not appear in local-only projects"
+  );
+
+  mockLists = [];
   plugin.deactivate();
 });

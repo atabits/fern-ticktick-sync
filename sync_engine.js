@@ -43,6 +43,69 @@ function isInboxProjectId(id) {
   return typeof id === "string" && id.startsWith("inbox");
 }
 
+/**
+ * Returns `true` when `entity` is a Fern Note (`kind === "note"`).
+ * TickTick Open API v1 does not support Fern Note lists/items, so we skip them cleanly.
+ */
+export function isNoteKind(entity) {
+  return Boolean(entity && typeof entity.kind === "string" && entity.kind.toLowerCase() === "note");
+}
+
+/**
+ * Cycle-safe check matching Fern 0.4+'s `ListTree::is_effectively_archived` / completed hierarchy:
+ * a nested project is inactive if either it or any ancestor along `parentId` is archived or completed.
+ */
+export function isListEffectivelyInactive(list, listById) {
+  if (!list || typeof list !== "object") return true;
+  const seen = new Set();
+  let cur = list;
+  while (cur) {
+    if (cur.archived || cur.completedAt) return true;
+    if (!cur.parentId || seen.has(cur.id)) break;
+    seen.add(cur.id);
+    cur = listById && typeof listById.get === "function" ? listById.get(cur.parentId) : null;
+  }
+  return false;
+}
+
+/**
+ * Cycle-safe nesting depth of a Fern project (`0` for root projects).
+ */
+export function getListDepth(list, listById) {
+  if (!list || typeof list !== "object") return 0;
+  const seen = new Set([list.id]);
+  let depth = 0;
+  let cur = list;
+  while (cur && cur.parentId) {
+    if (seen.has(cur.parentId)) break;
+    const parent = listById && typeof listById.get === "function" ? listById.get(cur.parentId) : null;
+    if (!parent) break;
+    seen.add(parent.id);
+    depth += 1;
+    cur = parent;
+  }
+  return depth;
+}
+
+/**
+ * Cycle-safe breadcrumb display path from root ancestor to `list` (e.g. `"Work / Backend"`).
+ */
+export function formatListPath(list, listById, sep = " / ") {
+  if (!list || typeof list !== "object") return "";
+  const parts = [];
+  const seen = new Set();
+  let cur = list;
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    const name = String(cur.name || "").trim();
+    if (name) parts.push(name);
+    if (!cur.parentId) break;
+    cur = listById && typeof listById.get === "function" ? listById.get(cur.parentId) : null;
+  }
+  parts.reverse();
+  return parts.join(sep) || String(list.name || "");
+}
+
 function safeParseJsonObject(raw, fallbackObj) {
   if (typeof raw === "string") {
     try {
@@ -311,6 +374,7 @@ export function createSyncEngine(fern, api) {
           op === "delete" ||
           op === "complete" ||
           Boolean(entity.completed || entity.wontDoAt || entity.deletedAt) ||
+          isNoteKind(entity) ||
           !listSynced;
         if (isClosedUnlinkedCandidate) {
           const tasks = safeParseJsonObject(raw.tasksJson, raw.tasks);
@@ -588,11 +652,14 @@ export function createSyncEngine(fern, api) {
 
       const fernLists = fern.lists.all();
       const fernListById = new Map();
+      for (const lst of fernLists) {
+        if (lst && lst.id) fernListById.set(lst.id, lst);
+      }
       const fernListsByName = new Map();
       for (const lst of fernLists) {
-        fernListById.set(lst.id, lst);
-        // Never match archived or completed Fern lists when linking by name.
-        if (lst.archived || lst.completedAt) continue;
+        // Never match archived/completed Fern projects (directly or via an archived/completed ancestor)
+        // or Note-only projects when linking by name.
+        if (isListEffectivelyInactive(lst, fernListById) || isNoteKind(lst)) continue;
         const key = String(lst.name || "").trim().toLowerCase();
         if (!key) continue;
         let bucket = fernListsByName.get(key);
@@ -601,6 +668,12 @@ export function createSyncEngine(fern, api) {
           fernListsByName.set(key, bucket);
         }
         bucket.push(lst);
+      }
+      // Prefer top-level / shallowest projects first when multiple nested projects share a name.
+      for (const bucket of fernListsByName.values()) {
+        if (bucket.length > 1) {
+          bucket.sort((a, b) => getListDepth(a, fernListById) - getListDepth(b, fernListById));
+        }
       }
 
       const activeRemoteProjects = [];
@@ -629,8 +702,12 @@ export function createSyncEngine(fern, api) {
 
         if (prev && prev.fernListId) {
           const existingList = fernListById.get(prev.fernListId);
-          if (existingList && (existingList.archived || existingList.completedAt)) {
-            // Keep link intact so we never spawn a duplicate Fern list, and auto-disable sync.
+          const existingInactive = existingList
+            ? isListEffectivelyInactive(existingList, fernListById)
+            : false;
+          const existingNote = existingList ? isNoteKind(existingList) : false;
+          if (existingList && (existingInactive || existingNote)) {
+            // Keep link intact so we never spawn a duplicate Fern project, and auto-disable sync.
             fernListId = existingList.id;
             claimedFernListIds.add(existingList.id);
             if (enabled) {
@@ -638,7 +715,9 @@ export function createSyncEngine(fern, api) {
               stateDirty = true;
               appendLog(
                 "warn",
-                `Auto-disabled TickTick list "${proj.name}" because the linked Fern list is archived/completed.`
+                existingNote
+                  ? `Auto-disabled TickTick project "${proj.name}" because the linked Fern project is a note project.`
+                  : `Auto-disabled TickTick project "${proj.name}" because the linked Fern project (or an ancestor) is archived/completed.`
               );
             }
           } else if (existingList && !claimedFernListIds.has(existingList.id)) {
@@ -948,6 +1027,25 @@ export function createSyncEngine(fern, api) {
               stateDirty = true;
               processedDirtyIds.add(fernId);
             }
+            continue;
+          }
+
+          // Case 2b: Converted to a Fern-only Note while still linked
+          if (isNoteKind(localTask)) {
+            const prevTtId = link.ttId;
+            unlinkTask(state, fernId);
+            if (prevTtId) {
+              state.unlinkedTtIds[prevTtId] = {
+                at: Date.now(),
+                fernId,
+                ttProjectId: (remoteTask && remoteTask.projectId) || link.ttProjectId || null,
+              };
+              remoteById.delete(prevTtId);
+            }
+            stateDirty = true;
+            skipPushFernIds.add(fernId);
+            appendLog("info", `Unlinked "${localTask.title}" (converted to a Fern note).`);
+            processedDirtyIds.add(fernId);
             continue;
           }
 
@@ -1535,7 +1633,7 @@ export function createSyncEngine(fern, api) {
         // Build dedup index (arrays of candidates) of currently unlinked open Fern tasks grouped by listId.
         const unlinkedFernByListAndKey = new Map();
         for (const ft of allFernTasks) {
-          if (ft.deletedAt || ft.completed || ft.wontDoAt || state.tasks[ft.id]) continue;
+          if (ft.deletedAt || ft.completed || ft.wontDoAt || isNoteKind(ft) || state.tasks[ft.id]) continue;
           const bucketKey = `${ft.listId || INBOX_KEY}::${dedupKey(ft.title, ft.dueDate)}`;
           let bucket = unlinkedFernByListAndKey.get(bucketKey);
           if (!bucket) {
@@ -1683,6 +1781,7 @@ export function createSyncEngine(fern, api) {
             ft.deletedAt ||
             ft.completed ||
             ft.wontDoAt ||
+            isNoteKind(ft) ||
             state.tasks[ft.id] ||
             skipPushFernIds.has(ft.id) ||
             state.unlinkedFernIds[ft.id]
@@ -1876,9 +1975,19 @@ export function createSyncEngine(fern, api) {
     syncing = true;
     try {
       const lists = fern.lists.all();
-      const lst = lists.find((l) => l && l.id === fernListId && !l.archived && !l.completedAt);
+      const listById = new Map();
+      for (const l of lists) {
+        if (l && l.id) listById.set(l.id, l);
+      }
+      const lst = lists.find(
+        (l) =>
+          l &&
+          l.id === fernListId &&
+          !isListEffectivelyInactive(l, listById) &&
+          !isNoteKind(l)
+      );
       if (!lst) {
-        return { ok: false, error: "List not found" };
+        return { ok: false, error: "Project not found or inactive" };
       }
       const state = loadState();
       for (const [ttPid, meta] of Object.entries(state.projects || {})) {
