@@ -8,13 +8,17 @@ Official two-way **TickTick Open API v1** synchronization plugin for [Fern](http
 - **Smart Initial Merge:** Matches existing active lists by name (disambiguating duplicate TickTick project names and auto-disabling archived Fern lists) and links matching `(title, dueDate)` tasks on first sync without creating duplicates or silently overwriting divergent fields.
 - **Full Field Coverage:** Projects/lists (including rename sync), Inbox, titles, notes & checklist descriptions (`kind: "CHECKLIST"` / `desc`), due/start dates & times (timezone/DST-safe all-day, multi-day spans, and single-day timed blocks), priorities (`0/1/3/5`), tags, checklists (`items` ordered by `sortOrder` preserving `items[].id`), subtasks (`parentId` with safe depth fallback), reminders, Won't Do (`status: -1`), and recurring rules (`RRULE`, `ERULE:NAME=FORGETTINGCURVE`, `ERULE:NAME=CUSTOM` ↔ `X-DATES`, `LUNAR`, `TT_SKIP`).
 - **Safe Vanished Task Detection:** Probes disappeared TickTick tasks via `GET /project/{pid}/task/{tid}` and verifies disabled projects before moving anything to Trash, distinguishing completions (`status: 2`), Won't Do (`status: -1`), moves to disabled lists, and true deletions (`404`).
+- **Global & China (Dida365 / 滴答清单) Support:** Switch between TickTick Global (`ticktick.com`) and Dida365 China (`dida365.com`) in **Plugin Settings → Account Region**.
 - **Configurable & Localized (EN / RU / ZH):** Sync mode (`two_way` / `pull_only` / `push_only`), conflict policy (`Last-Write-Wins` / `Fern wins` / `TickTick wins`), remote delete policy (`Move to Trash` / `Unlink only`), per-list checkboxes, auto-sync interval, sync progress bar, persisted `429` cooldown banner, and live activity log.
 
 ## Setup (OAuth 2.0)
-1. Open [TickTick Developer Portal](https://developer.ticktick.com/manage) and create an app.
-2. Set **OAuth redirect URL** to `http://127.0.0.1:18481/callback`.
-3. In Fern open **Settings → Plugins → TickTick Sync → Plugin Settings**, paste your **Client ID** and **Client Secret**, and save.
-4. Click **Open** on the **TickTick Sync** card and click **Sign In with TickTick**.
+1. In Fern open **Settings → Plugins → TickTick Sync → Plugin Settings** and select your **Account Region** (`TickTick Global` or `Dida365 / 滴答清单`).
+2. Open the corresponding Developer Portal ([TickTick](https://developer.ticktick.com/manage) or [Dida365](https://developer.dida365.com/manage)) and create an app.
+3. Set **OAuth redirect URL** to `http://127.0.0.1:18481/callback`.
+4. Paste your **Client ID** and **Client Secret** into **Plugin Settings** and save.
+5. Click **Open** on the **TickTick Sync** card and click **Sign In with TickTick**.
+
+> **Note on image attachments:** TickTick / Dida365 Open API v1 does not currently provide an endpoint to download binary image attachments. Image-only tasks with an empty title are labeled `[Image]` in Fern while preserving their original notes without sync loops.
 
 ## Development
 ```bash

@@ -4,7 +4,44 @@
 export const TICKTICK_API_BASE = "https://api.ticktick.com/open/v1";
 export const TICKTICK_AUTHORIZE_URL = "https://ticktick.com/oauth/authorize";
 export const TICKTICK_TOKEN_URL = "https://ticktick.com/oauth/token";
+export const TICKTICK_DEVELOPER_PORTAL_URL = "https://developer.ticktick.com/manage";
+
+export const DIDA365_API_BASE = "https://api.dida365.com/open/v1";
+export const DIDA365_AUTHORIZE_URL = "https://dida365.com/oauth/authorize";
+export const DIDA365_TOKEN_URL = "https://dida365.com/oauth/token";
+export const DIDA365_DEVELOPER_PORTAL_URL = "https://developer.dida365.com/manage";
+
 export const TICKTICK_SCOPES = ["tasks:read", "tasks:write"];
+
+export function resolveRegion(rawRegion) {
+  const val = String(rawRegion || "").trim().toLowerCase();
+  if (val === "cn" || val === "dida365" || val === "china") {
+    return "cn";
+  }
+  return "global";
+}
+
+export function getRegionEndpoints(rawRegion) {
+  const region = resolveRegion(rawRegion);
+  if (region === "cn") {
+    return {
+      region: "cn",
+      apiBase: DIDA365_API_BASE,
+      authorizeUrl: DIDA365_AUTHORIZE_URL,
+      tokenUrl: DIDA365_TOKEN_URL,
+      developerPortalUrl: DIDA365_DEVELOPER_PORTAL_URL,
+      brandName: "Dida365",
+    };
+  }
+  return {
+    region: "global",
+    apiBase: TICKTICK_API_BASE,
+    authorizeUrl: TICKTICK_AUTHORIZE_URL,
+    tokenUrl: TICKTICK_TOKEN_URL,
+    developerPortalUrl: TICKTICK_DEVELOPER_PORTAL_URL,
+    brandName: "TickTick",
+  };
+}
 
 const DEFAULT_RATE_LIMIT_MS = 60_000;
 const MIN_RATE_LIMIT_MS = 5_000;
@@ -138,14 +175,26 @@ export function createTickTickClient(fern, options = {}) {
 
   const retryDelaysMs = Array.isArray(options.retryDelaysMs) ? options.retryDelaysMs : [200];
 
+  function getEndpoints() {
+    return getRegionEndpoints(
+      fern && fern.settings && typeof fern.settings.get === "function"
+        ? fern.settings.get("region")
+        : "global"
+    );
+  }
+
   function defaultOAuthSetup() {
+    const endpoints = getEndpoints();
     const clientId = String(fern.settings.get("client_id") || "").trim();
     const hasSecret = Boolean(fern.settings.hasSecret("client_secret"));
     return {
       mode: "personal",
+      region: endpoints.region,
       clientId,
       hasSecret,
-      tokenUrl: TICKTICK_TOKEN_URL,
+      authorizeUrl: endpoints.authorizeUrl,
+      tokenUrl: endpoints.tokenUrl,
+      developerPortalUrl: endpoints.developerPortalUrl,
       clientSecretKey: hasSecret ? "client_secret" : undefined,
       tokenAuth: "basic",
       ready: Boolean(clientId && hasSecret),
@@ -236,7 +285,7 @@ export function createTickTickClient(fern, options = {}) {
       );
     }
 
-    const url = `${TICKTICK_API_BASE}${path}`;
+    const url = `${getEndpoints().apiBase}${path}`;
     const headers = {
       Authorization: "Bearer ${secret:access_token}",
       Accept: "application/json",
